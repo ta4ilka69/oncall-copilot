@@ -47,6 +47,7 @@ BUCKETS = ("0.01", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "+Inf")
 
 MEMORY_LIMIT_BYTES = 536870912    # 512 MiB, constant
 DISK_LIMIT_BYTES = 10737418240    # 10 GiB, constant
+FD_LIMIT = 65536                  # file descriptor limit, constant
 
 # Cumulative share of requests with latency <= le. Tables are chosen so that
 # histogram_quantile(0.95, ...) yields roughly the target p95.
@@ -73,7 +74,12 @@ BASELINE = {
     "latency": LATENCY_BASE,
     "mean_latency": 0.05,                   # seconds, feeds _sum
     "bank_timeout": (0.005, 0.005, 0.0),    # (share_from, share_to, ramp_seconds)
+    "bank_error": (0.005, 0.005, 0.0),      # share of bank calls answered with an error
+    "bank_up": (1.0, 1.0, 1.0),             # 1.0 = the bank dependency answers
+    "bank_latency_ms": (80.0, 80.0, 1.0),   # bank API latency in milliseconds
     "oom": None,                            # no OOM kills
+    "readiness_failures": None,             # no readiness probe failures
+    "fds": (30.0, 30.0, 1.0),               # percent of FD_LIMIT
     "cpu": (25.0, 25.0, 1.0),               # (from_pct, to_pct, ramp_seconds)
     "mem": (65.0, 65.0, 1.0),               # percent of the memory limit
     "disk": (45.0, 45.0, 1.0),
@@ -104,8 +110,40 @@ SCENARIOS = {
                  bank_timeout=(0.005, 0.42, 300.0), oom=None,
                  cpu=(28.0, 28.0, 1.0), mem=(60.0, 60.0, 1.0),
                  disk=(45.0, 45.0, 1.0), deploy_ok=1),
-    "runner": dict(BASELINE, deploy_ok=0),   # only the deploy flag flips
+    # Dependency failures: the bank API is down, answers with errors or too slowly.
+    "bank_down": dict(BASELINE,
+                      five_xx=0.20, latency=LATENCY_1250, mean_latency=0.60,
+                      bank_up=(1.0, 0.0, 0.0),   # the dependency stops answering at all
+                      cpu=(28.0, 28.0, 1.0), mem=(60.0, 60.0, 1.0),
+                      disk=(45.0, 45.0, 1.0), deploy_ok=1),
+    "bank_errors": dict(BASELINE,
+                        five_xx=0.14, latency=LATENCY_700, mean_latency=0.30,
+                        bank_error=(0.005, 0.30, 300.0),   # the bank answers with errors
+                        cpu=(28.0, 28.0, 1.0), mem=(60.0, 60.0, 1.0),
+                        disk=(45.0, 45.0, 1.0), deploy_ok=1),
+    "bank_slow": dict(BASELINE,
+                      five_xx=0.09, latency=LATENCY_1250, mean_latency=0.60,
+                      bank_latency_ms=(80.0, 1800.0, 300.0),  # the bank answers too slowly
+                      bank_timeout=(0.005, 0.02, 0.0),
+                      cpu=(28.0, 28.0, 1.0), mem=(60.0, 60.0, 1.0),
+                      disk=(45.0, 45.0, 1.0), deploy_ok=1),
+    # Platform failures: the pod is repeatedly taken out of rotation / runs out of file descriptors.
+    "readiness": dict(BASELINE,
+                      five_xx=0.11, latency=LATENCY_900, mean_latency=0.40,
+                      readiness_failures={"events_s": (30.0, 90.0), "every_s": 60.0},  # probe fails in bursts
+                      cpu=(28.0, 28.0, 1.0), mem=(60.0, 60.0, 1.0),
+                      disk=(45.0, 45.0, 1.0), deploy_ok=1),
+    "fds": dict(BASELINE,
+                five_xx=0.17, latency=LATENCY_900, mean_latency=0.40,
+                fds=(30.0, 100.0, 900.0),   # file descriptors leak to the limit
+                cpu=(28.0, 28.0, 1.0), mem=(60.0, 60.0, 1.0),
+                disk=(45.0, 45.0, 1.0), deploy_ok=1),
+    # Delivery failures (the GitLab imitation holds the matching pipeline): only the deploy flag flips.
+    "runner": dict(BASELINE, deploy_ok=0),
     "helm": dict(BASELINE, deploy_ok=0),
+    "ci_yaml": dict(BASELINE, deploy_ok=0),
+    "env": dict(BASELINE, deploy_ok=0),
+    "artifact": dict(BASELINE, deploy_ok=0),
 }
 
 
@@ -169,9 +207,9 @@ def code_share(code, five_xx_share):
     return five_xx_share * FIVE_XX_SPLIT[code]
 
 
-def bank_timeout_total(t, onset, spec):
-    """Closed-form integral of BANK_RPS * timeout_share over [EPOCH, t].
-    spec is (share_from, share_to, ramp_seconds); ramp_seconds=0 means a step."""
+def _bank_share_total(t, onset, spec):
+    """Closed-form integral of BANK_RPS * share over [EPOCH, t]. spec is
+    (share_from, share_to, ramp_seconds); ramp_seconds=0 means a step."""
     share_from, share_to, dur = spec
     total = BANK_RPS * share_from * max(0.0, min(t, onset) - EPOCH)
     if t <= onset:
@@ -186,11 +224,22 @@ def bank_timeout_total(t, onset, spec):
     return total
 
 
-def oom_total(t, onset, spec):
-    """OOM kill counter as discrete events: it steps by one at the moments listed in
-    spec["events_s"] (seconds after the fault onset), then by one every every_s.
-    Between events the counter stays flat, so an increase() over a window is an estimate
-    of how many events fell into it, not a continuous quantity."""
+def bank_timeout_total(t, onset, spec):
+    """Closed-form integral of BANK_RPS * timeout_share over [EPOCH, t]."""
+    return _bank_share_total(t, onset, spec)
+
+
+def bank_error_total(t, onset, spec):
+    """Closed-form integral of BANK_RPS * error_share over [EPOCH, t],
+    exactly the same shape as the timeout series."""
+    return _bank_share_total(t, onset, spec)
+
+
+def events_total(t, onset, spec):
+    """Discrete-event counter (OOM kills, readiness probe failures): it steps by one at
+    the moments listed in spec["events_s"] (seconds after the fault onset), then by one
+    every every_s. Between events the counter stays flat, so an increase() over a window
+    is an estimate of how many events fell into it, not a continuous quantity."""
     if spec is None or t <= onset:
         return 0.0
     dt = t - onset
@@ -202,6 +251,11 @@ def oom_total(t, onset, spec):
     return float(count)
 
 
+def oom_total(t, onset, spec):
+    """OOM kill counter as discrete events (see events_total)."""
+    return events_total(t, onset, spec)
+
+
 HEADER_LINES = (
     "# HELP http_requests_total Synthetic payment HTTP requests by status code.",
     "# TYPE http_requests_total counter",
@@ -209,8 +263,14 @@ HEADER_LINES = (
     "# TYPE http_request_duration_seconds histogram",
     "# HELP payment_bank_api_requests_total Synthetic bank API calls by status.",
     "# TYPE payment_bank_api_requests_total counter",
+    "# HELP payment_bank_api_up 1 if the bank dependency answers, 0 when it is down.",
+    "# TYPE payment_bank_api_up gauge",
+    "# HELP payment_bank_api_latency_ms Synthetic bank API latency in milliseconds.",
+    "# TYPE payment_bank_api_latency_ms gauge",
     "# HELP payment_oom_kills_total Synthetic container OOM kills.",
     "# TYPE payment_oom_kills_total counter",
+    "# HELP payment_readiness_probe_failures_total Synthetic readiness probe failures.",
+    "# TYPE payment_readiness_probe_failures_total counter",
     "# HELP payment_cpu_utilization_percent Synthetic CPU utilization.",
     "# TYPE payment_cpu_utilization_percent gauge",
     "# HELP payment_memory_working_set_bytes Synthetic memory working set.",
@@ -221,6 +281,10 @@ HEADER_LINES = (
     "# TYPE payment_disk_used_bytes gauge",
     "# HELP payment_disk_limit_bytes Disk limit (constant 10 GiB).",
     "# TYPE payment_disk_limit_bytes gauge",
+    "# HELP payment_file_descriptors_used Synthetic open file descriptors.",
+    "# TYPE payment_file_descriptors_used gauge",
+    "# HELP payment_file_descriptors_limit File descriptor limit (constant 65536).",
+    "# TYPE payment_file_descriptors_limit gauge",
     "# HELP payment_last_deploy_successful 1 if the last deploy succeeded.",
     "# TYPE payment_last_deploy_successful gauge",
 )
@@ -258,11 +322,18 @@ def samples(params, onset, t, ts_ms):
 
     # Bank API calls.
     timeouts = bank_timeout_total(t, onset, params["bank_timeout"])
+    errors = bank_error_total(t, onset, params["bank_error"])
     add("payment_bank_api_requests_total", 'status="timeout"', timeouts)
-    add("payment_bank_api_requests_total", 'status="ok"', BANK_RPS * (t - EPOCH) - timeouts)
+    add("payment_bank_api_requests_total", 'status="error"', errors)
+    add("payment_bank_api_requests_total", 'status="ok"',
+        BANK_RPS * (t - EPOCH) - timeouts - errors)
+    add("payment_bank_api_up", "", ramp(params["bank_up"], t, onset))
+    add("payment_bank_api_latency_ms", "", ramp(params["bank_latency_ms"], t, onset))
 
-    # OOM kills.
-    add("payment_oom_kills_total", "", oom_total(t, onset, params["oom"]))
+    # OOM kills and readiness probe failures (discrete event counters).
+    add("payment_oom_kills_total", "", events_total(t, onset, params["oom"]))
+    add("payment_readiness_probe_failures_total", "",
+        events_total(t, onset, params["readiness_failures"]))
 
     # Gauges.
     add("payment_cpu_utilization_percent", "", ramp(params["cpu"], t, onset))
@@ -272,6 +343,9 @@ def samples(params, onset, t, ts_ms):
     add("payment_disk_used_bytes", "",
         DISK_LIMIT_BYTES * ramp(params["disk"], t, onset) / 100.0)
     add("payment_disk_limit_bytes", "", DISK_LIMIT_BYTES)
+    add("payment_file_descriptors_used", "",
+        FD_LIMIT * ramp(params["fds"], t, onset) / 100.0)
+    add("payment_file_descriptors_limit", "", FD_LIMIT)
     add("payment_last_deploy_successful", "", params["deploy_ok"])
     return lines
 

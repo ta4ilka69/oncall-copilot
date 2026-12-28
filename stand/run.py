@@ -104,7 +104,8 @@ def wait_until(description, fn, deadline):
 def main():
     parser = argparse.ArgumentParser(description="Start the On-call Copilot training stand.")
     parser.add_argument("--scenario", default="baseline",
-                        help="baseline, memory, cpu, disk, bank, runner, helm")
+                        help="baseline, memory, cpu, disk, bank, runner, helm, "
+                             "bank_down, bank_errors, bank_slow, readiness, fds, ci_yaml, env, artifact")
     parser.add_argument("--onset-min", type=int, default=0,
                         help="how many minutes ago the fault started")
     parser.add_argument("--no-reset", action="store_true",
