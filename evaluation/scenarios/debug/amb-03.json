@@ -1,0 +1,36 @@
+{
+  "alertname": "HighHttp5xx",
+  "service": "payment",
+  "prometheus": {
+    "15m": {
+      "http_5xx_pct": 10,
+      "p95_ms": 600,
+      "memory_limit_used_pct": 60
+    },
+    "60m": {
+      "http_5xx_pct": 2,
+      "p95_ms": 200,
+      "memory_limit_used_pct": 60
+    }
+  },
+  "gitlab": [
+    {
+      "minutes_ago": 6,
+      "kind": "deploy",
+      "status": "failed",
+      "detail": "deploy в окружение production-prod: failed (задание deploy-prod: failed, script_failure); лог: Error: UPGRADE FAILED: payment.port - Invalid type. Expected: integer, given: string"
+    },
+    {
+      "minutes_ago": 25,
+      "kind": "pipeline",
+      "status": "failed",
+      "detail": "задание build: failed, runner_system_failure"
+    },
+    {
+      "minutes_ago": 50,
+      "kind": "deploy",
+      "status": "success",
+      "detail": "Деплой завершён"
+    }
+  ]
+}

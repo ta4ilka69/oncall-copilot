@@ -11,4 +11,7 @@ ai stuff
 docs
 control
 evaluation
+local-results
+dev/_evaluation
+.github
 README.md

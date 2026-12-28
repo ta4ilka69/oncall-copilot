@@ -1,0 +1,21 @@
+{
+  "alertname": "HighHttp5xx",
+  "service": "payment",
+  "prometheus": {
+    "15m": {
+      "http_5xx_pct": 17,
+      "p95_ms": 400,
+      "file_descriptors_used_pct": 100,
+      "memory_limit_used_pct": 61,
+      "cpu_pct": 33
+    },
+    "60m": {
+      "http_5xx_pct": 15,
+      "p95_ms": 380,
+      "file_descriptors_used_pct": 100,
+      "memory_limit_used_pct": 61,
+      "cpu_pct": 30
+    }
+  },
+  "gitlab": []
+}

@@ -1,0 +1,26 @@
+{
+  "alertname": "HighHttp5xx",
+  "service": "payment",
+  "prometheus": {
+    "15m": {
+      "http_5xx_pct": 18,
+      "p95_ms": 900,
+      "memory_limit_used_pct": 70,
+      "cpu_pct": 40
+    },
+    "60m": {
+      "http_5xx_pct": 2,
+      "p95_ms": 150,
+      "memory_limit_used_pct": 70,
+      "cpu_pct": 30
+    }
+  },
+  "gitlab": [
+    {
+      "minutes_ago": 4,
+      "kind": "deploy",
+      "status": "success",
+      "detail": "Деплой версии 1.4.2 завершён, проверка готовности пройдена"
+    }
+  ]
+}

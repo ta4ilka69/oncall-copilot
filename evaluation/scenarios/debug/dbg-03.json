@@ -1,0 +1,22 @@
+{
+  "alertname": "DeployFailed",
+  "service": "payment",
+  "prometheus": {
+    "15m": {
+      "http_5xx_pct": 0.2,
+      "p95_ms": 135
+    },
+    "60m": {
+      "http_5xx_pct": 0.2,
+      "p95_ms": 136
+    }
+  },
+  "gitlab": [
+    {
+      "minutes_ago": 20,
+      "kind": "pipeline",
+      "status": "failed",
+      "detail": "задание test: failed, script_failure; лог: 3 of 42 tests failed: expected 200, got 422"
+    }
+  ]
+}
