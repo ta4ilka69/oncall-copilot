@@ -19,6 +19,9 @@ STATUS_OFF = "off"
 # Окна метрик: имя → секунды.
 WINDOWS = (("15m", 900), ("60m", 3600))
 
+# Прирост счётчика по PromQL increase — оценка с экстраполяцией, а не точное число событий.
+ESTIMATE_METRICS = ("oom_kills", "readiness_probe_failures")
+
 # Окно событий GitLab.
 EVENT_WINDOW_SECONDS = 3600
 EVENT_LIMIT = 5

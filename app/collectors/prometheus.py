@@ -7,7 +7,7 @@ from datetime import datetime
 
 from ..config import Settings
 from ..net import SourceHttpError, describe_http_error, make_client
-from .types import STATUS_ERROR, STATUS_OK, WINDOWS, MetricObservation, SourceResult
+from .types import ESTIMATE_METRICS, STATUS_ERROR, STATUS_OK, WINDOWS, MetricObservation, SourceResult
 
 # Каждая метрика — один запрос. Делители с нулевым трафиком не дают ряда: числа не выдумываем.
 QUERIES: dict[str, str] = {
@@ -22,7 +22,16 @@ QUERIES: dict[str, str] = {
         '100 * sum(rate(payment_bank_api_requests_total{job="%(job)s",status="timeout"}[%(w)s]))'
         ' / sum(rate(payment_bank_api_requests_total{job="%(job)s"}[%(w)s]))'
     ),
+    "bank_api_error_pct": (
+        '100 * sum(rate(payment_bank_api_requests_total{job="%(job)s",status="error"}[%(w)s]))'
+        ' / sum(rate(payment_bank_api_requests_total{job="%(job)s"}[%(w)s]))'
+    ),
+    # Доступность зависимости: минимум за окно (0 — хотя бы раз не отвечал).
+    "bank_api_up": 'min(min_over_time(payment_bank_api_up{job="%(job)s"}[%(w)s]))',
+    # Средняя, а не максимум: рост задержки виден только сравнением среднего за 15 минут со средним за час.
+    "bank_api_latency_ms": 'avg(avg_over_time(payment_bank_api_latency_ms{job="%(job)s"}[%(w)s]))',
     "oom_kills": 'sum(increase(payment_oom_kills_total{job="%(job)s"}[%(w)s]))',
+    "readiness_probe_failures": 'sum(increase(payment_readiness_probe_failures_total{job="%(job)s"}[%(w)s]))',
     "cpu_pct": 'avg(avg_over_time(payment_cpu_utilization_percent{job="%(job)s"}[%(w)s]))',
     "memory_limit_used_pct": (
         '100 * max(max_over_time(payment_memory_working_set_bytes{job="%(job)s"}[%(w)s]))'
@@ -31,6 +40,10 @@ QUERIES: dict[str, str] = {
     "disk_limit_used_pct": (
         '100 * max(max_over_time(payment_disk_used_bytes{job="%(job)s"}[%(w)s]))'
         ' / max(payment_disk_limit_bytes{job="%(job)s"})'
+    ),
+    "file_descriptors_used_pct": (
+        '100 * max(max_over_time(payment_file_descriptors_used{job="%(job)s"}[%(w)s]))'
+        ' / max(payment_file_descriptors_limit{job="%(job)s"})'
     ),
 }
 
@@ -73,7 +86,7 @@ async def prometheus_live(settings: Settings, reference: datetime) -> SourceResu
             result.notes.append(f"Нет данных: {key} за {window}")
         else:
             # Прирост счётчика по PromQL increase — оценка с экстраполяцией, не точное число событий.
-            result.metrics.append(MetricObservation(key, window, outcome, estimate=(key == "oom_kills")))
+            result.metrics.append(MetricObservation(key, window, outcome, estimate=key in ESTIMATE_METRICS))
 
     if failures == len(outcomes):
         result.status = STATUS_ERROR

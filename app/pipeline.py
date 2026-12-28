@@ -7,6 +7,7 @@ from typing import Iterable
 from sqlalchemy import delete, select, update
 
 from .collectors import collect_all
+from .collectors.types import SourceResult
 from .config import (
     STATUS_COLLECTING,
     STATUS_ERROR,
@@ -78,6 +79,7 @@ async def process_analysis(ctx: AppContext, analysis_id: int) -> None:
 
     # 4. Ровно один вызов модели. Ответ не исправляется повторным запросом.
     messages = model_prompt.build_messages(alertname, service, starts_at, results, drafts)
+    has_candidates = bool(model_prompt.build_candidates(drafts, starts_at, alertname))
     raw, version, params, error = None, None, None, None
     try:
         reply = await chat(ctx.settings, messages)
@@ -88,7 +90,16 @@ async def process_analysis(ctx: AppContext, analysis_id: int) -> None:
     outcome = evaluate(raw, {draft.key for draft in drafts}, error)
     model_answer: dict | None = None
     grounding: Grounding | None = None
-    if outcome.status == STATUS_READY:
+    if not has_candidates:
+        # Ни один факт не подтверждает ни одну причину, поэтому обоснованная гипотеза невозможна (R-07)
+        # независимо от ответа модели. Модель нужна здесь только для формулировок «чего не хватает» и
+        # «что проверить»: её корректный отказ используется, остальное (готовая причина вне списка
+        # кандидатов, невалидный ответ, недоступность модели) на итог не влияет. Исходный ответ сохранён.
+        answered_refusal = outcome.status == STATUS_INSUFFICIENT
+        outcome = refusal_outcome(outcome, results)
+        if not answered_refusal:
+            log.warning("анализ %d: кандидатов нет, ответ модели не используется — опубликован отказ", analysis_id)
+    elif outcome.status == STATUS_READY:
         # Исходный ответ модели сохраняется как есть; оценка точности идёт по его классу.
         model_answer = {
             "class": outcome.hypothesis_class,
@@ -97,7 +108,9 @@ async def process_analysis(ctx: AppContext, analysis_id: int) -> None:
             "fact_ids": outcome.fact_ids,
         }
         # Обоснование проверяется по фактам этого анализа, без повторного обращения к модели.
-        grounding = check_grounding(outcome.cause, outcome.fact_ids, {draft.key: draft for draft in drafts}, reference)
+        grounding = check_grounding(
+            outcome.cause, outcome.fact_ids, {draft.key: draft for draft in drafts}, reference, alertname
+        )
         if grounding.status == SUPPORTED:
             # Публикуется класс модели и текст, собранный из фактов, прошедших проверку.
             outcome = Outcome(STATUS_READY, outcome.hypothesis_class, grounding.text, grounding.supports, outcome.cause)
@@ -136,6 +149,28 @@ def _fact_rows(analysis_id: int, drafts: Iterable[FactDraft]) -> list[Fact]:
         )
         for draft in drafts
     ]
+
+
+def refusal_outcome(outcome: Outcome, results: list[SourceResult]) -> Outcome:
+    """Итог «недостаточно данных» при пустом списке кандидатов.
+
+    Корректный отказ модели даёт формулировки missing и next_step; любой другой ответ заменяется
+    пояснением сервера. Пояснение всегда называет причину итога и упоминает сохранённый ответ модели,
+    если он был не отказом.
+    """
+    unavailable = [f"{result.title}: {result.reason}" for result in results if result.status != "ok"]
+    explanation = "Фактов недостаточно для обоснованной гипотезы: ни один факт не указывает на возможную причину."
+    if outcome.status != STATUS_INSUFFICIENT:
+        explanation += " Модель предложила свой вариант, но он не опирается на факты и не опубликован; исходный ответ сохранён."
+    if outcome.status == STATUS_INSUFFICIENT:
+        return Outcome(STATUS_INSUFFICIENT, explanation=explanation, missing=outcome.missing, next_step=outcome.next_step)
+    return Outcome(
+        STATUS_INSUFFICIENT,
+        explanation=explanation,
+        missing="Ни один факт не содержит признака возможной причины"
+        + (": " + "; ".join(unavailable) if unavailable else ""),
+        next_step="Проверить вручную состояние ресурсов, внешних зависимостей и последние деплои сервиса.",
+    )
 
 
 async def publish(

@@ -222,3 +222,53 @@ async def test_card_is_readable_by_the_same_url_after_restart(stand_factory):
     assert again == {**card, "elapsed_ms": again["elapsed_ms"]}
     assert (await second.client.get(f"/alerts/{card['id']}")).status_code == 200
     assert (await second.client.get("/")).status_code == 200 and f"/alerts/{card['id']}" in (await second.client.get("/")).text
+
+
+async def test_model_inventing_a_cause_without_candidates_ends_insufficient(stand_factory, tmp_path):
+    """Кандидатов нет, а модель назвала причину: подтвердить её нечем — опубликован отказ, а не ошибка."""
+    example = write_example(tmp_path / "only5xx.json", {
+        "prometheus": {"15m": {"http_5xx_pct": 13, "p95_ms": 1250}, "60m": {"http_5xx_pct": 4, "p95_ms": 490}}, "gitlab": [],
+    })
+    stand = await stand_factory(replay_file=example)
+    stand.model.reply = json.dumps({"status": "ready", "cause": "dependency_unavailable", "text": "Компонент недоступен.",
+                                    "fact_ids": ["F3"]})
+    _, card = await send_and_wait(stand.client)
+
+    assert card["status"] == "INSUFFICIENT", card
+    assert card["hypothesis"] is None and card["model_answer"] is None and card["grounding"] is None
+    assert card["facts"] and "ни один факт не указывает на возможную причину" in card["explanation"]
+    assert card["next_step"] and card["missing"]
+    assert len(stand.model.chat_requests()) == 1, "повторного обращения к модели нет"
+    async with stand.ctx.sessions() as session:
+        raw = (await session.execute(select(Analysis.raw_response).where(Analysis.id == card["id"]))).scalar_one()
+    assert "dependency_unavailable" in raw, "исходный ответ модели сохранён для разбора"
+    page = (await stand.client.get(f"/alerts/{card['id']}")).text
+    assert "Недостаточно данных" in page and "Подтвердить" not in page
+
+
+async def test_without_candidates_any_model_answer_ends_insufficient(stand_factory, tmp_path):
+    """Кандидатов нет: невалидный ответ и отказ модели дают один итог, формулировки отказа — берутся у модели."""
+    example = write_example(tmp_path / "only5xx.json", {
+        "prometheus": {"15m": {"http_5xx_pct": 13, "p95_ms": 1250}, "60m": {"http_5xx_pct": 4, "p95_ms": 490}}, "gitlab": [],
+    })
+    stand = await stand_factory(replay_file=example)
+    for reply, keeps_model_text in (
+        (json.dumps({"status": "ready", "cause": "resource_exhaustion", "text": "Ресурсы.", "fact_ids": ["F1"]}), False),
+        ("это не JSON", False),
+        (json.dumps({"status": "insufficient", "missing": "Нет данных о ресурсах.", "next_step": "Проверить память."}), True),
+    ):
+        stand.model.reply = reply
+        _, card = await send_and_wait(stand.client)
+        assert card["status"] == "INSUFFICIENT", (reply, card)
+        assert card["hypothesis"] is None and card["model_answer"] is None and card["grounding"] is None
+        assert "ни один факт не указывает на возможную причину" in card["explanation"]
+        if keeps_model_text:
+            assert card["missing"] == "Нет данных о ресурсах." and card["next_step"] == "Проверить память."
+            assert "не опирается на факты" not in card["explanation"]
+        else:
+            assert card["missing"] and card["next_step"] and "не опирается на факты" in card["explanation"]
+
+    # Модель недоступна при пустом списке кандидатов: гипотеза невозможна и без неё.
+    stand.model.fail = "connect"
+    _, card = await send_and_wait(stand.client)
+    assert card["status"] == "INSUFFICIENT" and card["facts"]

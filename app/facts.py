@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from .collectors.types import (
+    ESTIMATE_METRICS,
     EVENT_LIMIT,
     EVENT_WINDOW_SECONDS,
     SOURCE_GITLAB,
@@ -20,18 +21,27 @@ from .collectors.types import (
 METRIC_META: dict[str, tuple[str, str]] = {
     "http_5xx_pct": ("Доля ответов HTTP 5xx", "%"),
     "p95_ms": ("Задержка ответа p95", "мс"),
-    "bank_api_timeout_pct": ("Доля тайм-аутов Bank API", "%"),
+    "bank_api_timeout_pct": ("Доля таймаутов Bank API", "%"),
+    "bank_api_error_pct": ("Доля ошибок Bank API", "%"),
+    # Доступность: 1 — компонент отвечает, 0 — недоступен.
+    "bank_api_up": ("Доступность Bank API (1 — доступен, 0 — нет)", ""),
+    "bank_api_latency_ms": ("Задержка Bank API", "мс"),
     "oom_kills": ("Число завершений по OOM", ""),
+    "readiness_probe_failures": ("Число неудачных проверок готовности", ""),
     "cpu_pct": ("Средняя утилизация CPU", "%"),
     "memory_limit_used_pct": ("Пик использования лимита памяти", "%"),
     "disk_limit_used_pct": ("Пик использования лимита диска", "%"),
+    "file_descriptors_used_pct": ("Пик использования лимита файловых дескрипторов", "%"),
 }
-# Прирост счётчика из Prometheus — оценка с экстраполяцией, а не точное число событий.
-ESTIMATE_TITLES = {"oom_kills": "Оценка прироста завершений по OOM"}
+# Для каких счётчиков прирост — оценка (см. collectors.types) и как её назвать.
+ESTIMATE_TITLES = {
+    "oom_kills": "Оценка прироста завершений по OOM",
+    "readiness_probe_failures": "Оценка прироста неудачных проверок готовности",
+}
 
 # Метрики-максимумы при неизменном знаменателе (лимите): окно 60 минут содержит окно 15 минут,
 # поэтому его максимум не может быть меньше. Для средних, p95 и долей такого правила нет.
-MAX_METRICS = ("memory_limit_used_pct", "disk_limit_used_pct")
+MAX_METRICS = ("memory_limit_used_pct", "disk_limit_used_pct", "file_descriptors_used_pct")
 
 # Окно считается непокрытым, если наблюдений меньше его длины больше чем на минуту.
 COVERAGE_TOLERANCE_S = 60.0
@@ -73,8 +83,30 @@ def format_value(value: float, unit: str) -> str:
 
 
 def window_label(window: str) -> str:
-    """Подпись окна, привязанного к T."""
+    """Подпись окна, привязанного к T (для модели и API)."""
     return f"[T−{window[:-1]}м, T]"
+
+
+def minutes_word(count: int) -> str:
+    """1 минуту, 2 минуты, 5 минут, 21 минуту, 11 минут."""
+    if count % 100 in {11, 12, 13, 14}:
+        return "минут"
+    if count % 10 == 1:
+        return "минуту"
+    return "минуты" if count % 10 in {2, 3, 4} else "минут"
+
+
+def window_phrase(window: str) -> str:
+    """Окно словами для дежурного: без обозначения T."""
+    return "за последние 15 минут перед срабатыванием" if window == "15m" else f"за {window[:-1]} минут до срабатывания"
+
+
+def moment_phrase(moment: datetime, reference: datetime) -> str:
+    """Момент словами для дежурного: «за 35 минут до срабатывания», «в момент срабатывания»."""
+    minutes = minutes_before(moment, reference)
+    if minutes == 0:
+        return "в момент срабатывания"
+    return f"за {minutes} {minutes_word(minutes)} до срабатывания"
 
 
 def moment_label(moment: datetime, reference: datetime) -> str:
@@ -96,10 +128,11 @@ def metric_text(key: str, value: float, window: str, estimate: bool = False) -> 
 
 def event_text(event: GitLabEvent, reference: datetime) -> str:
     """Текст события: момент, к которому оно относится, и отдельно время создания, если оно другое."""
-    label = moment_label(event.at, reference)
+    label = moment_phrase(event.at, reference)
     kind, status = event.kind, event.status
     if event.finished_at and event.created_at and abs((event.finished_at - event.created_at).total_seconds()) > 60:
-        return f"{kind}: {status} (завершён {label}, создан {moment_label(event.created_at, reference)}) — {event.detail}"
+        return (f"{kind}: {status} (завершён {label}, создан {moment_phrase(event.created_at, reference)})"
+                f" — {event.detail}")
     return f"{kind}: {status} ({label}) — {event.detail}"
 
 
