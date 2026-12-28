@@ -1,4 +1,6 @@
-name: oncall
+# Имя проекта — префикс томов. Изолированный запуск: другое имя (-p) и свободные порты через
+# переменные *_PORT, тогда данные основного стенда не затрагиваются.
+name: ${COMPOSE_PROJECT_NAME:-oncall}
 
 services:
   db:
@@ -8,7 +10,7 @@ services:
       POSTGRES_PASSWORD: oncall
       POSTGRES_DB: oncall
     ports:
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -29,7 +31,7 @@ services:
       - ./prometheus/rules.yml:/etc/prometheus/rules.yml:ro
       - promdata:/prometheus
     ports:
-      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://localhost:9090/-/ready"]
       interval: 5s
@@ -46,7 +48,7 @@ services:
       - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - alertmanagerdata:/alertmanager
     ports:
-      - "127.0.0.1:9093:9093"
+      - "127.0.0.1:${ALERTMANAGER_PORT:-9093}:9093"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://localhost:9093/-/ready"]
       interval: 5s
@@ -60,7 +62,7 @@ services:
       SCENARIO: ${SCENARIO:-baseline}
       FAULT_START_MIN_AGO: ${FAULT_START_MIN_AGO:-0}
     ports:
-      - "127.0.0.1:8081:8080"
+      - "127.0.0.1:${GENERATOR_PORT:-8081}:8080"
     restart: unless-stopped
 
   gitlab-mock:
@@ -69,13 +71,16 @@ services:
       SCENARIO: ${SCENARIO:-baseline}
       PROJECT_ID: ${GITLAB_PROJECT:-payment}
     ports:
-      - "127.0.0.1:8082:8080"
+      - "127.0.0.1:${GITLAB_MOCK_PORT:-8082}:8080"
     restart: unless-stopped
 
   copilot:
     build:
       context: ..
       dockerfile: Dockerfile
+      args:
+        # Коммит сборки: APP_COMMIT=$(git rev-parse --short HEAD) docker compose ... up -d --build
+        APP_COMMIT: ${APP_COMMIT:-unknown}
     image: oncall-copilot:local
     depends_on:
       db:
@@ -98,7 +103,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${COPILOT_PORT:-8000}:8000"
     volumes:
       - ../dev:/app/dev:ro
     healthcheck:

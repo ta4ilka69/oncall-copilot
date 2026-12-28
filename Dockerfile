@@ -6,6 +6,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HOST=0.0.0.0 \
     PORT=8000
 
+# Коммит сборки передаётся при сборке (docker compose: APP_COMMIT), чтобы /healthz и отчёты
+# оценки качества называли версию приложения.
+ARG APP_COMMIT=unknown
+ENV APP_COMMIT=$APP_COMMIT
+
 WORKDIR /app
 
 COPY requirements.txt ./

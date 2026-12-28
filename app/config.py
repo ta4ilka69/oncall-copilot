@@ -12,6 +12,9 @@ SourceMode = Literal["replay", "live", "off"]
 SUPPORTED_SERVICES = ("payment",)
 SUPPORTED_ALERTNAMES = ("HighHttp5xx", "DeployFailed")
 
+# Версия приложения: видна в /healthz и попадает в отчёты оценки качества.
+APP_VERSION = "0.2.0"
+
 # Допустимые классы причин (R-02). Модели класс передаётся кодом без национальных символов:
 # так ответ не «плывёт» по языку. Код однозначно превращается в класс карточки.
 CLASS_CODES: dict[str, str] = {
