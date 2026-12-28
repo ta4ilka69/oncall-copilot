@@ -18,7 +18,7 @@
         <td>
           <span class="badge {{ card.status_kind }}">{{ card.status_label }}</span>
           {% if card.hypothesis %}<span class="muted"> · {{ card.hypothesis.class }}</span>{% endif %}
-          {% if card.decision %}<span class="muted"> · {{ card.decision_label }}</span>{% endif %}
+          {% if card.decision %}<span class="muted"> · решение: {{ card.decision_label }}</span>{% endif %}
         </td>
         <td class="num">{{ card.elapsed_ms }} мс</td>
       </tr>
