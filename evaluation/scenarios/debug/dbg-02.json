@@ -1,0 +1,22 @@
+{
+  "alertname": "DeployFailed",
+  "service": "payment",
+  "prometheus": {
+    "15m": {
+      "http_5xx_pct": 0.2,
+      "p95_ms": 135
+    },
+    "60m": {
+      "http_5xx_pct": 0.2,
+      "p95_ms": 136
+    }
+  },
+  "gitlab": [
+    {
+      "minutes_ago": 12,
+      "kind": "pipeline",
+      "status": "failed",
+      "detail": "ошибка .gitlab-ci.yml: did not find expected key while parsing a block mapping"
+    }
+  ]
+}

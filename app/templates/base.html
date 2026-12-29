@@ -18,6 +18,17 @@
 {% block content %}{% endblock %}
 </main>
 <script>
+// Подсветка факта при переходе по ссылке из гипотезы; без скрипта работает стандартный :target.
+document.addEventListener("click", function (event) {
+  const link = event.target.closest('a[href^="#"]');
+  if (!link) return;
+  const target = document.getElementById(link.getAttribute("href").slice(1));
+  if (!target) return;
+  target.classList.add("flash");
+  setTimeout(function () { target.classList.remove("flash"); }, 2000);
+});
+</script>
+<script>
 async function decide(id, result, button) {
   button.disabled = true;
   try {

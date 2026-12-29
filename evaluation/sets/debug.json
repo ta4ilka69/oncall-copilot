@@ -1,0 +1,124 @@
+{
+  "name": "debug",
+  "kind": "debug",
+  "scenarios": [
+    {
+      "id": "dbg-01",
+      "input": "evaluation/scenarios/debug/dbg-01.json"
+    },
+    {
+      "id": "dbg-02",
+      "input": "evaluation/scenarios/debug/dbg-02.json"
+    },
+    {
+      "id": "dbg-03",
+      "input": "evaluation/scenarios/debug/dbg-03.json"
+    },
+    {
+      "id": "dbg-04",
+      "input": "evaluation/scenarios/debug/dbg-04.json"
+    },
+    {
+      "id": "dbg-05",
+      "input": "evaluation/scenarios/debug/dbg-05.json"
+    },
+    {
+      "id": "dbg-06",
+      "input": "evaluation/scenarios/debug/dbg-06.json"
+    },
+    {
+      "id": "dbg-07",
+      "input": "evaluation/scenarios/debug/dbg-07.json"
+    },
+    {
+      "id": "dbg-08",
+      "input": "evaluation/scenarios/debug/dbg-08.json"
+    },
+    {
+      "id": "dbg-09",
+      "input": "evaluation/scenarios/debug/dbg-09.json"
+    },
+    {
+      "id": "dbg-10",
+      "input": "evaluation/scenarios/debug/dbg-10.json"
+    },
+    {
+      "id": "dbg-11",
+      "input": "evaluation/scenarios/debug/dbg-11.json"
+    },
+    {
+      "id": "dbg-12",
+      "input": "evaluation/scenarios/debug/dbg-12.json"
+    },
+    {
+      "id": "dbg-13",
+      "input": "evaluation/scenarios/debug/dbg-13.json"
+    },
+    {
+      "id": "dbg-14",
+      "input": "evaluation/scenarios/debug/dbg-14.json"
+    },
+    {
+      "id": "dbg-15",
+      "input": "evaluation/scenarios/debug/dbg-15.json"
+    },
+    {
+      "id": "dbg-16",
+      "input": "evaluation/scenarios/debug/dbg-16.json"
+    },
+    {
+      "id": "neg-01",
+      "input": "evaluation/scenarios/debug/neg-01.json"
+    },
+    {
+      "id": "neg-02",
+      "input": "evaluation/scenarios/debug/neg-02.json"
+    },
+    {
+      "id": "neg-03",
+      "input": "evaluation/scenarios/debug/neg-03.json"
+    },
+    {
+      "id": "neg-04",
+      "input": "evaluation/scenarios/debug/neg-04.json",
+      "environment": {
+        "prometheus": "down"
+      }
+    },
+    {
+      "id": "neg-05",
+      "input": "evaluation/scenarios/debug/neg-05.json",
+      "environment": {
+        "prometheus": "down",
+        "gitlab": "down"
+      }
+    },
+    {
+      "id": "neg-06",
+      "input": "evaluation/scenarios/debug/neg-06.json",
+      "environment": {
+        "model": "down"
+      }
+    },
+    {
+      "id": "amb-01",
+      "input": "evaluation/scenarios/debug/amb-01.json"
+    },
+    {
+      "id": "amb-02",
+      "input": "evaluation/scenarios/debug/amb-02.json"
+    },
+    {
+      "id": "amb-03",
+      "input": "evaluation/scenarios/debug/amb-03.json"
+    },
+    {
+      "id": "amb-04",
+      "input": "evaluation/scenarios/debug/amb-04.json"
+    },
+    {
+      "id": "amb-05",
+      "input": "evaluation/scenarios/debug/amb-05.json"
+    }
+  ]
+}

@@ -10,7 +10,7 @@
       <div class="meta">Начало срабатывания: <b>{{ card.alert.starts_at | dt }}</b></div>
       <details class="times">
         <summary>Время обработки и отсчёта окон</summary>
-        <div class="meta">Окна данных отсчитываются от T = {{ card.reference_at | dt }} (время начала срабатывания).</div>
+        <div class="meta">Окна данных отсчитываются от начала срабатывания алерта ({{ card.reference_at | dt }}).</div>
         <div class="meta">Приём уведомления: {{ card.received_at | dt }}{% if card.published_at %} · публикация: {{ card.published_at | dt }}{% endif %}</div>
         <div class="meta">Повторных уведомлений о том же срабатывании: {{ card.alert.repeat_count }}</div>
         {% if card.alert.labels %}
@@ -54,7 +54,10 @@
   {% endif %}
   {% if card.grounding %}
   <div class="grounding">
-    <span class="badge ok">Проверка обоснования: {{ card.grounding_label }}</span>
+    <div class="grounding-main">
+      <span class="badge info">Проверка обоснования сервером: {{ card.grounding_label }}</span>
+      <span class="note">{{ card.grounding_note }}</span>
+    </div>
     {% if card.grounding.unrelated %}
     <span class="muted">модель ссылалась также на факты, которые к причине не относятся: {{ fact_links(card.grounding.unrelated) }}</span>
     {% endif %}
@@ -70,10 +73,10 @@
   <p class="note">Причину и класс выбрала модель {{ card.model.version }}. Это предположение, а не установленная причина: проверьте его по фактам.</p>
   <div class="decision">
     {% if card.decision %}
-      <span class="badge neutral">Решение дежурного: {{ card.decision_label }}</span>
+      <span class="badge {{ card.decision_kind }}">Решение дежурного: {{ card.decision_label }}</span>
       <span class="muted">{{ card.decision.decided_at | dt }}</span>
     {% else %}
-      <span class="badge neutral">Ожидает решения</span>
+      <span class="badge neutral">Решение дежурного: ожидает решения</span>
       <button onclick="decide({{ card.id }}, 'confirmed', this)">Подтвердить</button>
       <button class="secondary" onclick="decide({{ card.id }}, 'rejected', this)">Отклонить</button>
     {% endif %}
@@ -88,8 +91,9 @@
   {% if card.next_step %}<p><b>Что проверить дальше:</b> {{ card.next_step }}</p>{% endif %}
   {% if card.grounding %}
   <div class="grounding">
-    <div class="eyebrow">Проверка обоснования: {{ card.grounding_label }}</div>
+    <div class="eyebrow">Проверка обоснования сервером: {{ card.grounding_label }}</div>
     <p>Модель назвала причину «{{ card.grounding.title }}» (класс {{ card.model_answer.class }}) и сослалась на факты {{ fact_links(card.model_answer.fact_ids) }}.</p>
+    {% if card.grounding.reason %}<p>{{ card.grounding.reason }}.</p>{% endif %}
     {% if card.grounding.contradictions %}
     <ul>
       {% for item in card.grounding.contradictions %}
@@ -109,7 +113,7 @@
   {% else %}
   <p class="note">
     Гипотеза и класс не опубликованы, действий для дежурного нет.
-    {% if card.status == "ERROR" and card.model %}Собранные факты сохранены; неверный ответ модели хранится в базе отдельно от карточки.{% endif %}
+    {% if card.status == "ERROR" and card.model %}Собранные факты сохранены и показаны ниже; исходный ответ модели сохранён отдельно от карточки.{% endif %}
   </p>
   {% endif %}
 </section>
@@ -139,7 +143,7 @@
   {% endif %}
 
   {% if card.metric_table %}
-  <h2>Метрики Prometheus <span class="muted">по окнам до T</span></h2>
+  <h2>Метрики Prometheus <span class="muted">до срабатывания алерта</span></h2>
   <table class="list metrics">
     <thead>
       <tr><th>Метрика</th>{% for window, title in card.window_titles.items() %}<th>{{ title }}</th>{% endfor %}</tr>
@@ -149,7 +153,7 @@
       <tr>
         <td>{{ row.title }}{% if row.unit %} <span class="muted">({{ row.unit }})</span>{% endif %}</td>
         {% for window, cell in row.cells.items() %}
-        <td class="num">{% if cell %}<span id="{{ cell.id }}" class="cell">{{ cell.short }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+        <td class="num">{% if cell %}<span id="{{ cell.id }}" class="cell"><span class="fact-id">{{ cell.id }}</span> {{ cell.short }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
         {% endfor %}
       </tr>
     {% endfor %}
@@ -158,11 +162,11 @@
   {% endif %}
 
   {% if card.events %}
-  <h2>События GitLab <span class="muted">за 60 минут до T</span></h2>
+  <h2>События GitLab <span class="muted">за час до срабатывания алерта</span></h2>
   <ol class="facts">
     {% for fact in card.events %}
     <li id="{{ fact.id }}" class="fact">
-      <div class="fact-head"><span class="fact-id">{{ fact.id }}</span><span class="muted">{{ fact.period }}</span></div>
+      <div class="fact-head"><span class="fact-id">{{ fact.id }}</span><span class="muted">{{ fact.when }}</span></div>
       <div>{{ fact.text }}</div>
       {% if fact.ref %}<a href="{{ fact.ref }}" target="_blank" rel="noopener noreferrer">открыть в источнике</a>{% endif %}
     </li>
@@ -175,7 +179,7 @@
   <ol class="facts">
     {% for fact in card.other_facts %}
     <li id="{{ fact.id }}" class="fact">
-      <div class="fact-head"><span class="fact-id">{{ fact.id }}</span><span class="tag">{{ card.titles.get(fact.source, fact.source) }}</span><span class="muted">{{ fact.period }}</span></div>
+      <div class="fact-head"><span class="fact-id">{{ fact.id }}</span><span class="tag">{{ card.titles.get(fact.source, fact.source) }}</span><span class="muted">{{ fact.when }}</span></div>
       <div>{{ fact.text }}</div>
     </li>
     {% endfor %}
@@ -198,9 +202,12 @@
   {% else %}
   <p class="muted">Определяются после сбора фактов.</p>
   {% endif %}
-  <p class="muted tiny">
-    Модель: {% if card.model %}{{ card.model.version }} (temperature {{ card.model.params.temperature }}, тайм-аут {{ card.model.params.timeout_s }} с){% else %}не вызывалась{% endif %}.
-    От приёма уведомления до публикации: {{ card.elapsed_ms }} мс.
-  </p>
+  <details class="times">
+    <summary>Параметры модели</summary>
+    <p class="muted tiny">
+      Модель: {% if card.model %}{{ card.model.version }} (temperature {{ card.model.params.temperature }}, тайм-аут {{ card.model.params.timeout_s }} с){% else %}не вызывалась{% endif %}.
+      От приёма уведомления до публикации: {{ card.elapsed_ms }} мс.
+    </p>
+  </details>
 </section>
 {% endblock %}

@@ -222,3 +222,109 @@ async def test_card_is_readable_by_the_same_url_after_restart(stand_factory):
     assert again == {**card, "elapsed_ms": again["elapsed_ms"]}
     assert (await second.client.get(f"/alerts/{card['id']}")).status_code == 200
     assert (await second.client.get("/")).status_code == 200 and f"/alerts/{card['id']}" in (await second.client.get("/")).text
+
+
+ONLY_5XX = {
+    "prometheus": {"15m": {"http_5xx_pct": 13, "p95_ms": 1250}, "60m": {"http_5xx_pct": 4, "p95_ms": 490}}, "gitlab": [],
+}
+
+
+async def _raw(stand, analysis_id: int) -> str:
+    async with stand.ctx.sessions() as session:
+        return (await session.execute(select(Analysis.raw_response).where(Analysis.id == analysis_id))).scalar_one()
+
+
+async def test_off_list_cause_is_rejected_and_kept_for_audit(stand_factory, tmp_path):
+    """Модель назвала причину вне списка кандидатов: ответ отклонён с названной причиной, исходный ответ сохранён.
+
+    FR-05, R-07: без подтверждающих фактов гипотеза не публикуется. Выбор модели не заменяется «правильным»:
+    класс и причина модели сохраняются для оценки точности.
+    """
+    stand = await stand_factory(replay_file=write_example(tmp_path / "only5xx.json", ONLY_5XX))
+    stand.model.reply = json.dumps({"status": "ready", "cause": "dependency_unavailable", "text": "Компонент недоступен.",
+                                    "fact_ids": ["F3"]})
+    _, card = await send_and_wait(stand.client)
+
+    assert card["status"] == "ERROR", card
+    assert card["hypothesis"] is None and card["facts"]
+    assert card["model_answer"]["class"] == "зависимость" and card["model_answer"]["cause"] == "dependency_unavailable"
+    assert card["grounding"]["status"] == "unsupported" and card["grounding"]["supports"] == []
+    reason = card["grounding"]["reason"]
+    assert reason and "не было в списке возможных причин" in reason and "Недоступность внешнего компонента" in reason
+    assert card["explanation"] == "Ответ модели не прошёл проверку: " + reason
+    assert len(stand.model.chat_requests()) == 1, "повторного обращения к модели нет"
+    assert "dependency_unavailable" in await _raw(stand, card["id"]), "исходный ответ модели сохранён дословно"
+    page = (await stand.client.get(f"/alerts/{card['id']}")).text
+    assert "Ошибка анализа" in page and "не было в списке возможных причин" in page and "Подтвердить" not in page
+
+
+async def test_without_candidates_model_errors_stay_errors(stand_factory, tmp_path):
+    """Кандидатов нет: отказ модели даёт INSUFFICIENT с её формулировками; невалидный ответ и сбой вызова — ERROR (FR-05).
+
+    Технический сбой не выдаётся за «недостаточно данных», и карточка не приписывает модели предложенный вариант,
+    когда ответа не было.
+    """
+    stand = await stand_factory(replay_file=write_example(tmp_path / "only5xx.json", ONLY_5XX))
+    cases = (
+        (json.dumps({"status": "ready", "cause": "resource_exhaustion", "text": "Ресурсы.", "fact_ids": ["F1"]}),
+         "ERROR", "неизвестная причина"),
+        ("это не JSON", "ERROR", "не является JSON"),
+        (json.dumps({"status": "insufficient", "missing": "Нет данных о ресурсах.", "next_step": "Проверить память."}),
+         "INSUFFICIENT", "модель отказалась назвать причину"),
+        ("fail:connect", "ERROR", "Модель не дала ответ: сервер модели недоступен"),
+        ("fail:timeout", "ERROR", "Модель не дала ответ: тайм-аут"),
+    )
+    for reply, status, fragment in cases:
+        stand.model.fail = reply[5:] if reply.startswith("fail:") else None
+        stand.model.reply = json.dumps({"status": "ready", "cause": "cpu_pressure", "text": "x", "fact_ids": ["F1"]})
+        if not reply.startswith("fail:"):
+            stand.model.reply = reply
+        _, card = await send_and_wait(stand.client)
+        assert card["status"] == status, (reply, card["status"], card["explanation"])
+        assert card["hypothesis"] is None and card["facts"], "факты сохранены при любом итоге"
+        assert fragment in card["explanation"], (reply, card["explanation"])
+        if status == "INSUFFICIENT":
+            assert card["missing"] == "Нет данных о ресурсах." and card["next_step"] == "Проверить память."
+            assert card["model_answer"] is None
+        else:
+            assert "предложила" not in card["explanation"], "карточка не приписывает модели предложенный вариант"
+    assert len(stand.model.chat_requests()) == len(cases), "по одному обращению к модели на анализ"
+
+
+HELM_DEPLOY = {"minutes_ago": 3, "kind": "deploy", "status": "failed", "detail": "Helm values: invalid type for replicas"}
+FAILED_TESTS = {"minutes_ago": 20, "kind": "pipeline", "status": "failed",
+                "detail": "задание test: failed, script_failure; лог: 2 of 42 tests failed"}
+
+
+async def test_generic_pipeline_cause_is_valid_only_for_event_without_specific_cause(stand_factory, tmp_path):
+    """Несколько событий: общий сбой допустим лишь для того, у которого нет конкретной причины."""
+    stand = await stand_factory(replay_file=write_example(
+        tmp_path / "two.json", {"prometheus": {}, "gitlab": [HELM_DEPLOY, FAILED_TESTS]}))
+    original = stand.model.handler
+
+    def responder(cause: str, cited: str):
+        def handler(request):
+            if request.url.path == "/api/chat":
+                prompt = json.loads(json.loads(request.content)["messages"][1]["content"])
+                helm = next(f["id"] for f in prompt["facts"] if f.get("detail") == HELM_DEPLOY["detail"])
+                tests = next(f["id"] for f in prompt["facts"] if f.get("detail") == FAILED_TESTS["detail"])
+                ids = {"helm": [helm], "tests": [tests], "both": [helm, tests]}[cited]
+                stand.model.reply = json.dumps({"status": "ready", "cause": cause, "text": "Сбой доставки.", "fact_ids": ids})
+            return original(request)
+        return handler
+
+    for cause, cited, status, fragment in (
+        ("pipeline_failure", "tests", "READY", "Упавший pipeline"),
+        ("pipeline_failure", "helm", "ERROR", "точнее описывается причиной «Ошибка настройки deploy»"),
+        ("pipeline_failure", "both", "ERROR", "точнее описывается причиной «Ошибка настройки deploy»"),
+        ("deploy_config_error", "tests", "ERROR", "нет признака этой причины"),
+        ("deploy_config_error", "helm", "READY", "Deploy упал из-за настройки"),
+    ):
+        net.set_transport_override("model", httpx.MockTransport(responder(cause, cited)))
+        _, card = await send_and_wait(
+            stand.client, [alert_payload(alertname="DeployFailed", fingerprint=f"fp{cited}{cause}"[:16].ljust(16, "0"))])
+        prompt = json.loads(stand.model.payloads()[-1]["messages"][-1]["content"])
+        assert [c["cause"] for c in prompt["candidates"]] == ["deploy_config_error", "pipeline_failure"]
+        assert card["status"] == status, (cause, cited, card["status"], card["explanation"])
+        assert fragment in (card["hypothesis"]["text"] if status == "READY" else card["explanation"])
+        assert card["model_answer"]["cause"] == cause, "выбор модели сохранён как есть, а не заменён правильным"

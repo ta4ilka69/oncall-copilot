@@ -19,12 +19,17 @@ from conftest import SECRET, make_settings
 T = datetime(2026, 12, 22, 12, 0, 0, tzinfo=timezone.utc)
 MARKERS = {
     "p95_ms": "histogram_quantile",
-    "bank_api_timeout_pct": "payment_bank_api_requests_total{status",
+    "bank_api_timeout_pct": "payment_bank_api_requests_total{status=\"timeout",
+    "bank_api_error_pct": "payment_bank_api_requests_total{status=\"error",
+    "bank_api_up": "payment_bank_api_up{",
+    "bank_api_latency_ms": "payment_bank_api_latency_ms{",
     "http_5xx_pct": "http_requests_total{code=~",
     "oom_kills": "payment_oom_kills_total",
+    "readiness_probe_failures": "payment_readiness_probe_failures_total",
     "cpu_pct": "payment_cpu_utilization_percent",
     "memory_limit_used_pct": "payment_memory_working_set_bytes",
     "disk_limit_used_pct": "payment_disk_used_bytes",
+    "file_descriptors_used_pct": "payment_file_descriptors_used",
 }
 
 
@@ -81,8 +86,8 @@ async def test_prometheus_asks_every_metric_for_both_windows_at_T():
     result = await prometheus.prometheus_live(make_settings(prometheus_job="pay'ment"), T)
 
     assert result.status == STATUS_OK and result.mode == "live"
-    assert len(result.metrics) == 14 and result.coverage == {"15m": 900.0, "60m": 3600.0}
-    assert len(stub.queries) == 16 and all(q["time"] == f"{T.timestamp():.3f}" for q in stub.queries), "все запросы на момент T"
+    assert len(result.metrics) == 24 and result.coverage == {"15m": 900.0, "60m": 3600.0}
+    assert len(stub.queries) == 26 and all(q["time"] == f"{T.timestamp():.3f}" for q in stub.queries), "все запросы на момент T"
     assert all("job=\"pay'ment\"" in q["query"] for q in stub.queries), "метка сервиса подставляется во все запросы"
     quoted = install_prometheus(PrometheusStub({("oom_kills", "60m"): 1.0}))
     await prometheus.prometheus_live(make_settings(prometheus_job='pay"ment'), T)
@@ -96,7 +101,7 @@ async def test_prometheus_all_requests_failing_is_error_with_reason():
     result = await prometheus.prometheus_live(make_settings(source_timeout_s=5), T)
 
     assert result.status == STATUS_ERROR and result.metrics == []
-    assert result.reason == "тайм-аут 5 с (16 из 16 запросов)"
+    assert result.reason == "тайм-аут 5 с (26 из 26 запросов)"
 
 
 async def test_prometheus_partial_failure_keeps_other_metrics():
@@ -358,7 +363,7 @@ async def test_long_pipeline_finished_shortly_before_T_counts_by_finish():
     assert event.status == "failed" and event.finished_at is not None
     assert round((now - event.finished_at).total_seconds() / 60) == 2 and round((now - event.created_at).total_seconds() / 60) == 40
     drafts = build_fact_drafts([result], now)
-    assert drafts[0].time_label == "T−2м" and "создан T−40м" in drafts[0].text, "время завершения и создания различаются"
+    assert drafts[0].time_label == "T−2м" and "создан за 40 минут до срабатывания" in drafts[0].text, "время завершения и создания различаются"
 
 
 async def test_finished_at_wins_over_updated_at():

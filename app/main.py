@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -15,7 +16,7 @@ from sqlalchemy import select, text
 
 from .collectors import source_modes
 from .collectors.types import SOURCE_TITLES
-from .config import STATUS_READY, Settings
+from .config import APP_VERSION, STATUS_READY, Settings
 from .context import AppContext
 from .db import create_db_engine, make_session_factory, parse_iso, to_db, utcnow
 from .models import Analysis, Decision
@@ -58,7 +59,7 @@ def create_app(settings: Settings | None = None, schema: str | None = None) -> F
             await ctx.worker.stop()
             await engine.dispose()
 
-    app = FastAPI(title="On-call Copilot", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="On-call Copilot", version=APP_VERSION, lifespan=lifespan)
     app.state.ctx = ctx
     app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
@@ -106,6 +107,8 @@ def create_app(settings: Settings | None = None, schema: str | None = None) -> F
         return {
             "status": "ok",
             "db": "ok",
+            # Версия и коммит сборки образа (APP_COMMIT) — для отчётов оценки качества.
+            "app": {"version": APP_VERSION, "commit": os.environ.get("APP_COMMIT") or None},
             "sources": source_modes(settings),
             "model": {"url": settings.ollama_url, "model": settings.ollama_model, **(worker.model_info if worker else {})},
             "worker": {

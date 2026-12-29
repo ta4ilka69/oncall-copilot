@@ -11,7 +11,10 @@
     python dev/demo.py insufficient           # d05 + модель → INSUFFICIENT, пробел и следующий шаг
     python dev/demo.py repeat                 # десять одинаковых webhook одновременно → одна карточка
     python dev/demo.py source-failure         # факты памяти с OOM + отказ GitLab; модель работает
-    python dev/demo.py live --scenario memory --onset-min 20 [--accept]   # алерт через Prometheus → Alertmanager
+    Адрес приложения — COPILOT_BASE или COPILOT_PORT (по умолчанию 8000); для изолированной копии стенда
+    задайте те же COMPOSE_PROJECT_NAME и *_PORT, что и при её запуске.
+
+    python dev/demo.py live --scenario memory --onset-min 20 [--accept]   # алерт через Prometheus → Alertmanager (сценарии: baseline, memory, cpu, disk, bank, runner, helm, bank_down, bank_errors, bank_slow, readiness, fds, ci_yaml, env, artifact)
     python dev/demo.py decision               # две новые карточки: одну подтвердить, другую отклонить
     python dev/demo.py restart                # перезапуск сервиса: карточка читается по прежнему URL
     python dev/demo.py tests                  # pytest (SQLite; TEST_DATABASE_URL — одноразовая база PostgreSQL)
@@ -38,7 +41,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 STAND = ROOT / "stand"
 COMPOSE = ["docker", "compose", "-f", str(STAND / "docker-compose.yml"), "--project-directory", str(STAND)]
-BASE = "http://127.0.0.1:8000"
+# Порт приложения задаётся той же переменной, что и в docker-compose.yml: у изолированной копии стенда
+# (другое COMPOSE_PROJECT_NAME и COPILOT_PORT) скрипт обращается к её приложению, а не к основной.
+BASE = os.environ.get("COPILOT_BASE") or f"http://127.0.0.1:{os.environ.get('COPILOT_PORT', '8000')}"
 TERMINAL = {"READY", "INSUFFICIENT", "ERROR"}
 
 # В Git Bash и при перенаправлении вывода Python по умолчанию пишет в кодировке локали,
@@ -272,10 +277,20 @@ LIVE_EXPECT = {
     "bank": ("HighHttp5xx", "зависимость"),
     "runner": ("DeployFailed", "pipeline"),
     "helm": ("DeployFailed", "конфиг"),
+    "bank_down": ("HighHttp5xx", "зависимость"),
+    "bank_errors": ("HighHttp5xx", "зависимость"),
+    "bank_slow": ("HighHttp5xx", "зависимость"),
+    "readiness": ("HighHttp5xx", "конфиг"),
+    "fds": ("HighHttp5xx", "ресурсы"),
+    "ci_yaml": ("DeployFailed", "pipeline"),
+    "env": ("DeployFailed", "конфиг"),
+    "artifact": ("DeployFailed", "pipeline"),
 }
 # GitLab в режиме replay отвечает примером из dev/, подобранным под сценарий.
 REPLAY_FOR = {"baseline": "d01", "memory": "d01", "cpu": "d01", "disk": "d01", "bank": "d03",
-              "runner": "d02", "helm": "d04"}
+              "runner": "d02", "helm": "d04", "bank_down": "d03", "bank_errors": "d03",
+              "bank_slow": "d03", "readiness": "d03", "fds": "d03", "ci_yaml": "d02", "env": "d04",
+              "artifact": "d02"}
 
 
 def cmd_live(_: str, args: argparse.Namespace) -> None:
@@ -389,7 +404,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=sorted(COMMANDS))
     parser.add_argument("--scenario", default="memory",
-                        help="сценарий стенда: baseline, memory, cpu, disk, bank, runner, helm")
+                        help="сценарий стенда: baseline, memory, cpu, disk, bank, runner, helm, "
+                             "bank_down, bank_errors, bank_slow, readiness, fds, ci_yaml, env, artifact")
     parser.add_argument("--onset-min", type=int, default=20, help="сколько минут назад начался сбой")
     parser.add_argument("--alertname", default=None, help="переопределить ожидаемый тип алерта")
     parser.add_argument("--gitlab", default="replay", choices=["replay", "live"],

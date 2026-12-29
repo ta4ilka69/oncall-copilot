@@ -46,6 +46,28 @@ Prometheus и загрузки истории, печатает URLs и сост
   (заголовок `PRIVATE-TOKEN` обязателен, подойдёт любое непустое значение)
 - Postgres стенда: 127.0.0.1:5433 (oncall/oncall; база oncall)
 
+## Изолированная копия стенда
+
+Для проверки запуска с нуля поднимите вторую копию с другим именем проекта и портами:
+тома и данные основного стенда не затрагиваются.
+
+```sh
+APP_COMMIT=$(git rev-parse --short HEAD) COMPOSE_PROJECT_NAME=oncall-check \
+POSTGRES_PORT=55433 PROMETHEUS_PORT=19090 ALERTMANAGER_PORT=19093 \
+GENERATOR_PORT=18081 GITLAB_MOCK_PORT=18082 COPILOT_PORT=18000 \
+docker compose -f stand/docker-compose.yml --project-directory stand up -d --build
+python dev/smoke.py --base http://127.0.0.1:18000 --expect READY
+```
+
+`APP_COMMIT` попадает в образ и виден в `/healthz` и отчётах оценки. С теми же переменными
+окружения `stand/run.py` и `dev/demo.py` работают с копией: `run.py` берёт имя проекта, имена
+томов и порты из итоговой конфигурации Compose и сбрасывает только тома своего проекта
+(том с карточками не сбрасывается никогда), `demo.py` обращается к `COPILOT_PORT` (или
+`COPILOT_BASE`). Без этих переменных оба скрипта работают с основным стендом.
+
+Адрес Prometheus для сервиса можно переопределить (`PROMETHEUS_URL`); инструмент оценки
+пользуется этим для имитации отказа источника.
+
 ## Сценарии
 
 | Сценарий | Ожидаемый алерт | Что происходит |
@@ -55,12 +77,24 @@ Prometheus и загрузки истории, печатает URLs и сост
 | `cpu` | `HighHttp5xx` | CPU 25→97% за 5 минут, 5xx 8%, p95 ~900мс |
 | `disk` | `HighHttp5xx` | диск 45→99% за 15 минут, 5xx 6%, p95 ~700мс |
 | `bank` | `HighHttp5xx` | таймауты банка 0.5→42% за 5 минут, 5xx 13%, p95 ~1250мс |
+| `bank_down` | `HighHttp5xx` | банк-зависимость недоступна: `payment_bank_api_up` 1→0, 5xx 20%, p95 ~1250мс |
+| `bank_errors` | `HighHttp5xx` | банк отвечает ошибками на 0.5→30% вызовов за 5 минут, 5xx 14%, p95 ~700мс |
+| `bank_slow` | `HighHttp5xx` | задержка банка 80→1800мс за 5 минут, таймауты до 2%, 5xx 9%, p95 ~1250мс |
+| `readiness` | `HighHttp5xx` | readiness-проба периодически не проходит (счётчик отказов растёт раз в минуту), 5xx 11%, p95 ~900мс |
+| `fds` | `HighHttp5xx` | файловые дескрипторы 30→100% лимита за 15 минут, 5xx 17%, p95 ~900мс |
 | `runner` | `DeployFailed` | упал CI-раннер: пайплайн failed, job `build` c `runner_system_failure` |
 | `helm` | `DeployFailed` | деплой failed: helm-ошибка в логе `deploy-prod` (`payment.port` — строка вместо числа) |
+| `ci_yaml` | `DeployFailed` | ошибка в `.gitlab-ci.yml`: pipeline failed с `yaml_errors`, заданий нет |
+| `env` | `DeployFailed` | деплой failed: `PAYMENT_PORT` — не число (ошибка переменной окружения) |
+| `artifact` | `DeployFailed` | сборка failed: артефакт не получен (`failed to fetch artifact: 503`) |
 
 Авария начинается `--onset-min` минут назад (или `FAULT_START_MIN_AGO`), история
 метрик за последний час согласована со сценарием. Сценарий для новых измерений
 можно переключить без пересоздания: `POST /__control/scenario?name=cpu&onset_min_ago=5`.
+
+Нехватка ресурса определяется по среднему за 15 минут, поэтому для сценария `cpu` задавайте
+`--onset-min 20`: при более позднем начале сбоя среднее ниже порога, и анализ корректно
+завершается отказом с подсказкой, что проверить.
 
 ## Настройка источников
 
@@ -97,6 +131,20 @@ Prometheus и загрузки истории, печатает URLs и сост
 | `python dev/demo.py decision` | Подтверждение и отклонение сохраняются отдельно от ответа модели |
 | `python dev/demo.py restart` | Карточки доступны по прежним адресам после перезапуска |
 
+Живой прогон (`live`) проходит цепочку генератор → Prometheus → Alertmanager → webhook → модель.
+С флагами `--accept --accept-grounding` скрипт проверяет класс и подтверждение обоснования.
+
+```sh
+python dev/demo.py live --scenario memory --onset-min 20 --accept --accept-grounding   # ресурсы
+python dev/demo.py live --scenario bank --onset-min 10 --accept --accept-grounding     # зависимость
+python dev/demo.py live --scenario runner --onset-min 10 --accept --accept-grounding   # pipeline
+python dev/demo.py live --scenario helm --onset-min 10 --accept --accept-grounding     # конфиг
+python dev/demo.py live --scenario env --onset-min 10 --gitlab live --accept --accept-grounding
+```
+
+Остальные сценарии таблицы запускаются так же; для сбоев доставки (`ci_yaml`, `env`, `artifact`)
+укажите `--gitlab live`, чтобы событие пришло из имитации GitLab.
+
 ## API
 
 | Метод и путь | Назначение |
@@ -106,7 +154,7 @@ Prometheus и загрузки истории, печатает URLs и сост
 | `GET /api/alerts` | Последние 50 карточек |
 | `GET /api/alerts/{id}` | Результат анализа в JSON |
 | `POST /api/alerts/{id}/decision` | Поле `decision` со значением `confirmed` или `rejected`. Без опубликованной гипотезы возвращается HTTP 409 |
-| `GET /healthz` | Состояние базы, источников, модели и обработчика |
+| `GET /healthz` | Состояние базы, источников, модели и обработчика; версия приложения и коммит сборки |
 
 ## Локальная разработка
 
@@ -118,8 +166,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File dev\ollama.ps1 start
 powershell -NoProfile -ExecutionPolicy Bypass -File dev\ollama.ps1 pull -Model qwen2.5:3b-instruct
 ```
 
-Для запуска приложения на хосте настройте `DATABASE_URL` в корневом `.env`,
-установите зависимости из `requirements.txt`, затем выполните `alembic upgrade head`
+Для запуска приложения на хосте задайте `DATABASE_URL` в переменной окружения: миграции читают
+только её, а приложение берёт ту же переменную из окружения или из корневого `.env`.
+Установите зависимости из `requirements.txt`, затем выполните `alembic upgrade head`
 и `python -m app`. Освободите порт 8000, если его занимает контейнер Copilot.
 
 Для тестов на PostgreSQL используйте выделенный тестовый сервер и роль с правом
@@ -129,4 +178,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File dev\ollama.ps1 pull -Model q
 ## Остановка
 
 В каталоге `stand` выполните `docker compose stop`. Карточки сохраняются в томе
-`oncall_pgdata`. Команда `docker compose down -v` удаляет том вместе с данными.
+`oncall_pgdata` (префикс — имя проекта). Команда `docker compose down -v` удаляет том вместе с данными.

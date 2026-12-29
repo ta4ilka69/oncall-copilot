@@ -1,0 +1,25 @@
+{
+  "alertname": "HighHttp5xx",
+  "service": "payment",
+  "prometheus": {
+    "15m": {
+      "http_5xx_pct": 7,
+      "p95_ms": 2400,
+      "memory_limit_used_pct": 64,
+      "cpu_pct": 25,
+      "disk_limit_used_pct": 44,
+      "oom_kills": 0,
+      "bank_api_timeout_pct": 0.6
+    },
+    "60m": {
+      "http_5xx_pct": 1,
+      "p95_ms": 130,
+      "memory_limit_used_pct": 64,
+      "cpu_pct": 25,
+      "disk_limit_used_pct": 44,
+      "oom_kills": 0,
+      "bank_api_timeout_pct": 0.5
+    }
+  },
+  "gitlab": []
+}

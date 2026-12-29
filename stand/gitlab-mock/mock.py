@@ -18,7 +18,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 SCENARIO = os.environ.get("SCENARIO", "baseline")
-KNOWN_SCENARIOS = ("baseline", "memory", "cpu", "disk", "bank", "runner", "helm")
+KNOWN_SCENARIOS = ("baseline", "memory", "cpu", "disk", "bank", "runner", "helm",
+                   "ci_yaml", "env", "artifact")
 if SCENARIO not in KNOWN_SCENARIOS:
     print(f"WARNING: unknown scenario {SCENARIO!r}, falling back to baseline", flush=True)
     SCENARIO = "baseline"
@@ -30,11 +31,18 @@ SHA_OK = "3f2a9c8e1d7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f"
 SHA_FAIL = "b47e1f30a2c9d8b7a6f5e4d3c2b1a0f9e8d7c6b5"
 PIPELINE_OK_ID = 1000      # the older, successful pipeline
 PIPELINE_FAIL_ID = 1001    # the newer, failed pipeline (runner/helm)
+PIPELINE_CI_ID = 1002      # the newer, failed pipeline (ci_yaml: broken .gitlab-ci.yml)
+PIPELINE_ENV_ID = 1003     # the newer, failed pipeline (env: non-numeric env variable)
+PIPELINE_ARTIFACT_ID = 1004  # the newer, failed pipeline (artifact: fetch failed)
 JOB_BUILD_ID = 2000
 JOB_TEST_ID = 2001
 JOB_FAIL_BUILD_ID = 2002
 JOB_FAIL_TEST_ID = 2003
 JOB_DEPLOY_ID = 2004       # deploy-prod, referenced by deployments as deployable
+JOB_ENV_BUILD_ID = 2010
+JOB_ENV_TEST_ID = 2011
+JOB_ENV_DEPLOY_ID = 2012   # deploy-prod of the env scenario
+JOB_ARTIFACT_BUILD_ID = 2013
 ENVIRONMENT = {"id": 1, "name": "production-prod"}
 
 TRACE_BUILD_OK = "$ make build\nBuilding payment v1.4.2\nBuild finished\nJOB status: success"
@@ -47,6 +55,19 @@ TRACE_DEPLOY_FAIL = (
     "Error: values don't meet the specifications of the schemas: payment.port - Invalid type. Expected: integer, given: string\n"
     "JOB status: failed"
 )
+TRACE_ENV_DEPLOY_FAIL = (
+    "$ helm upgrade payment ./chart\n"
+    "Error: UPGRADE FAILED: execution error at (payment/templates/deployment.yaml:12:7): PAYMENT_PORT=abc\n"
+    "Error: Invalid value: \"abc\": cannot convert to integer, environment variable PAYMENT_PORT must be a number\n"
+    "JOB status: failed"
+)
+TRACE_ARTIFACT_BUILD_FAIL = (
+    "$ make build\n"
+    "Downloading artifacts from the previous stage...\n"
+    "ERROR: Job failed: failed to fetch artifact: 503 Service Unavailable from artifacts server\n"
+    "JOB status: failed"
+)
+YAML_ERROR = "did not find expected key while parsing a block mapping at line 12"
 
 
 def iso(ts):
@@ -100,14 +121,15 @@ def build_state(now):
         traces[JOB_TEST_ID] = TRACE_TEST_OK
 
     def failed_pipeline(pid, min_ago, kind):
-        dur = 10.0 if kind == "runner" else 300.0
+        dur = {"ci_yaml": 5.0, "runner": 10.0}.get(kind, 300.0)
         finished = now - min_ago * 60.0
         created = finished - dur
         pipelines.append({
             "id": pid, "status": "failed", "ref": "main", "sha": SHA_FAIL,
             "created_at": iso(created), "updated_at": iso(finished),
             "web_url": f"{BASE_URL}/{PROJECT_ID}/-/pipelines/{pid}",
-            "duration": dur, "yaml_errors": None,
+            "duration": dur,
+            "yaml_errors": YAML_ERROR if kind == "ci_yaml" else None,
         })
         if kind == "runner":
             # The runner died before the job even started.
@@ -119,6 +141,55 @@ def build_state(now):
                 "finished_at": None, "duration": None,
             }]
             traces[JOB_FAIL_BUILD_ID] = ""
+        elif kind == "ci_yaml":
+            # The pipeline never started: .gitlab-ci.yml does not parse. The jobs endpoint of a real
+            # GitLab answers with an empty list for such a pipeline, not with 404.
+            jobs[pid] = []
+        elif kind == "env":
+            # Build and test succeed; deploy-prod fails on a non-numeric environment variable.
+            b_start = created + 2.0
+            b_fin = b_start + 78.0
+            t_start = b_fin + 2.0
+            t_fin = t_start + 88.0
+            d_start = t_fin + 2.0
+            d_fin = finished
+            jobs[pid] = [
+                {
+                    "id": JOB_ENV_BUILD_ID, "name": "build", "stage": "build", "status": "success",
+                    "failure_reason": None,
+                    "web_url": f"{BASE_URL}/{PROJECT_ID}/-/jobs/{JOB_ENV_BUILD_ID}",
+                    "created_at": iso(created + 1.0), "started_at": iso(b_start),
+                    "finished_at": iso(b_fin), "duration": b_fin - b_start,
+                },
+                {
+                    "id": JOB_ENV_TEST_ID, "name": "test", "stage": "test", "status": "success",
+                    "failure_reason": None,
+                    "web_url": f"{BASE_URL}/{PROJECT_ID}/-/jobs/{JOB_ENV_TEST_ID}",
+                    "created_at": iso(b_fin + 1.0), "started_at": iso(t_start),
+                    "finished_at": iso(t_fin), "duration": t_fin - t_start,
+                },
+                {
+                    "id": JOB_ENV_DEPLOY_ID, "name": "deploy-prod", "stage": "deploy", "status": "failed",
+                    "failure_reason": "script_failure",
+                    "web_url": f"{BASE_URL}/{PROJECT_ID}/-/jobs/{JOB_ENV_DEPLOY_ID}",
+                    "created_at": iso(t_fin + 1.0), "started_at": iso(d_start),
+                    "finished_at": iso(d_fin), "duration": d_fin - d_start,
+                },
+            ]
+            traces[JOB_ENV_BUILD_ID] = TRACE_BUILD_OK
+            traces[JOB_ENV_TEST_ID] = TRACE_TEST_OK
+            traces[JOB_ENV_DEPLOY_ID] = TRACE_ENV_DEPLOY_FAIL
+        elif kind == "artifact":
+            # Build fails: the artifact of the previous stage cannot be fetched.
+            b_start = created + 2.0
+            jobs[pid] = [{
+                "id": JOB_ARTIFACT_BUILD_ID, "name": "build", "stage": "build", "status": "failed",
+                "failure_reason": "script_failure",
+                "web_url": f"{BASE_URL}/{PROJECT_ID}/-/jobs/{JOB_ARTIFACT_BUILD_ID}",
+                "created_at": iso(created + 1.0), "started_at": iso(b_start),
+                "finished_at": iso(finished), "duration": finished - b_start,
+            }]
+            traces[JOB_ARTIFACT_BUILD_ID] = TRACE_ARTIFACT_BUILD_FAIL
         else:  # helm
             b_start = created + 2.0
             b_fin = b_start + 78.0
@@ -200,6 +271,17 @@ def build_state(now):
         failed_pipeline(PIPELINE_FAIL_ID, 7, "helm")
         success_pipeline(PIPELINE_OK_ID, 65)   # deliberately outside the last-hour window
         failed_deployment(6)
+    elif SCENARIO == "ci_yaml":
+        # .gitlab-ci.yml does not parse: the pipeline fails in 5 s with yaml_errors, no jobs.
+        failed_pipeline(PIPELINE_CI_ID, 10, "ci_yaml")
+        success_pipeline(PIPELINE_OK_ID, 55)
+    elif SCENARIO == "env":
+        # deploy-prod fails on a non-numeric PAYMENT_PORT; the last deployment failed too.
+        failed_pipeline(PIPELINE_ENV_ID, 9, "env")
+        failed_deployment(8)
+    elif SCENARIO == "artifact":
+        # build fails: the artifact of the previous stage cannot be fetched (503).
+        failed_pipeline(PIPELINE_ARTIFACT_ID, 12, "artifact")
 
     pipelines.sort(key=lambda p: p["updated_at"], reverse=True)
     deployments.sort(key=lambda d: d["updated_at"], reverse=True)

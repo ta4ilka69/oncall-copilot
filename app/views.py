@@ -12,7 +12,7 @@ from .config import (
     TERMINAL_STATUSES,
 )
 from .db import from_db, iso, utcnow
-from .facts import METRIC_META, format_value, metric_order
+from .facts import METRIC_META, format_value, metric_order, moment_phrase, window_phrase
 from .models import Analysis
 
 STATUS_LABELS = {
@@ -24,12 +24,17 @@ STATUS_LABELS = {
     STATUS_ERROR: "Ошибка анализа",
 }
 SOURCE_STATUS_LABELS = {"ok": "Доступен", "error": "Недоступен", "off": "Не подключён"}
-MODE_LABELS = {"replay": "replay (пример из dev/)", "live": "live (HTTP)", "off": "выключен"}
+# Режим источника словами: техническое обозначение остаётся в скобках для сопоставления с настройками.
+MODE_LABELS = {"replay": "учебный пример (replay)", "live": "настоящий источник (live)", "off": "выключен"}
 DECISION_LABELS = {"confirmed": "Подтверждена", "rejected": "Отклонена"}
+DECISION_KINDS = {"confirmed": "ok", "rejected": "err"}  # зелёная и красная плашка решения дежурного
 STEP_LABELS = ((STATUS_RECEIVED, "Получен"), (STATUS_COLLECTING, "Сбор фактов"), (STATUS_GENERATING, "Обращение к модели"))
 WINDOW_TITLES = {"15m": "за 15 минут", "60m": "за 60 минут"}
-GROUNDING_LABELS = {"supported": "обоснование подтверждено фактами", "contradicted": "объяснение противоречит фактам",
-                    "unsupported": "объяснение не подтверждено фактами"}
+GROUNDING_LABELS = {"supported": "подтверждено фактами", "contradicted": "противоречит фактам",
+                    "unsupported": "не подтверждено фактами"}
+# Проверка сервером не доказывает правильность причины — это напоминание стоит рядом с её плашкой.
+GROUNDING_NOTE = ("Проверка подтверждает, что процитированные значения соответствуют правилам причины, "
+                  "но не доказывает, что причина верна, — её проверяет дежурный.")
 
 
 def elapsed_ms(analysis: Analysis) -> int:
@@ -155,6 +160,17 @@ def _window_of(fact) -> str | None:
     return next((window for window, length in WINDOWS if seconds == length), None)
 
 
+def _when_label(fact, reference) -> str:
+    """Момент или окно словами для дежурного; служебная метка с T остаётся только в API (period)."""
+    if fact.source == SOURCE_PROMETHEUS and fact.metric:
+        window = _window_of(fact)
+        if window:
+            return window_phrase(window)
+    if fact.observed_at:
+        return moment_phrase(from_db(fact.observed_at), reference)
+    return ""
+
+
 def metric_table(facts) -> list[dict]:
     """Сравнительная таблица: строка — метрика, колонки — окна 15 и 60 минут. Суммы по окнам не считаются."""
     cells: dict[str, dict[str, dict]] = {}
@@ -177,6 +193,9 @@ def analysis_to_view(analysis: Analysis) -> dict:
     cited_ids = card["hypothesis"]["fact_ids"] if card["hypothesis"] else []
     by_id = {fact["id"]: fact for fact in facts}
     in_table = {cell["id"] for row in metric_table(analysis.facts) for cell in row["cells"].values() if cell}
+    reference = from_db(analysis.reference_at)
+    # Человекочитаемое время факта для страницы; ключи совпадают с id фактов из базы.
+    when = {fact.key: _when_label(fact, reference) for fact in analysis.facts}
     card.update(
         status_label=STATUS_LABELS.get(analysis.status, analysis.status),
         status_kind="busy" if not terminal else {"READY": "ok", "INSUFFICIENT": "warn", "ERROR": "err"}[analysis.status],
@@ -188,15 +207,20 @@ def analysis_to_view(analysis: Analysis) -> dict:
         source_status_labels=SOURCE_STATUS_LABELS,
         mode_labels=MODE_LABELS,
         decision_label=DECISION_LABELS.get(card["decision"]["result"]) if card["decision"] else None,
+        decision_kind=DECISION_KINDS.get(card["decision"]["result"], "neutral") if card["decision"] else "neutral",
         can_decide=analysis.status == STATUS_READY,
         titles=SOURCE_TITLES,
         window_titles=WINDOW_TITLES,
         metric_table=metric_table(analysis.facts),
-        events=[fact for fact in facts if fact["source"] == SOURCE_GITLAB],
-        other_facts=[fact for fact in facts if fact["id"] not in in_table and fact["source"] != SOURCE_GITLAB],
+        events=[{**fact, "when": when[fact["id"]]} for fact in facts if fact["source"] == SOURCE_GITLAB],
+        other_facts=[
+            {**fact, "when": when[fact["id"]]}
+            for fact in facts if fact["id"] not in in_table and fact["source"] != SOURCE_GITLAB
+        ],
         # Значения процитированных фактов — рядом с выводом, с переходом к строке таблицы.
         cited=[by_id[fact_id] for fact_id in cited_ids if fact_id in by_id],
         grounding_label=GROUNDING_LABELS.get(card["grounding"]["status"]) if card["grounding"] else None,
+        grounding_note=GROUNDING_NOTE,
     )
     return card
 
