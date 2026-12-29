@@ -11,6 +11,9 @@
     python dev/demo.py insufficient           # d05 + модель → INSUFFICIENT, пробел и следующий шаг
     python dev/demo.py repeat                 # десять одинаковых webhook одновременно → одна карточка
     python dev/demo.py source-failure         # факты памяти с OOM + отказ GitLab; модель работает
+    Адрес приложения — COPILOT_BASE или COPILOT_PORT (по умолчанию 8000); для изолированной копии стенда
+    задайте те же COMPOSE_PROJECT_NAME и *_PORT, что и при её запуске.
+
     python dev/demo.py live --scenario memory --onset-min 20 [--accept]   # алерт через Prometheus → Alertmanager (сценарии: baseline, memory, cpu, disk, bank, runner, helm, bank_down, bank_errors, bank_slow, readiness, fds, ci_yaml, env, artifact)
     python dev/demo.py decision               # две новые карточки: одну подтвердить, другую отклонить
     python dev/demo.py restart                # перезапуск сервиса: карточка читается по прежнему URL
@@ -38,7 +41,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 STAND = ROOT / "stand"
 COMPOSE = ["docker", "compose", "-f", str(STAND / "docker-compose.yml"), "--project-directory", str(STAND)]
-BASE = "http://127.0.0.1:8000"
+# Порт приложения задаётся той же переменной, что и в docker-compose.yml: у изолированной копии стенда
+# (другое COMPOSE_PROJECT_NAME и COPILOT_PORT) скрипт обращается к её приложению, а не к основной.
+BASE = os.environ.get("COPILOT_BASE") or f"http://127.0.0.1:{os.environ.get('COPILOT_PORT', '8000')}"
 TERMINAL = {"READY", "INSUFFICIENT", "ERROR"}
 
 # В Git Bash и при перенаправлении вывода Python по умолчанию пишет в кодировке локали,
