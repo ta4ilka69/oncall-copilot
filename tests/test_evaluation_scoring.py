@@ -289,3 +289,115 @@ def test_report_renders_from_metrics(tmp_path):
     assert "неполный" in markdown and "не достигнут" in markdown
     assert scoring.NO_CLASS in markdown
     assert report.render_csv(incidents).splitlines()[0].startswith("scenario_id")
+
+
+# --------------------------------------------------------------------------------------
+# Ревью PR #1: ожидаемые ID прогона, частичный прогон, контрольный набор, хеш разметки
+# --------------------------------------------------------------------------------------
+
+
+def test_lost_answer_is_counted_in_denominator_and_every_breakdown():
+    """20 эталонов, 19 доставленных ответов: потерянный ответ даёт 19/20 и виден во всех разбивках."""
+    labels = make_labels_20()
+    results = make_results_20(20, labels)[:19]
+    metrics = scoring.compute_metrics(results, labels, kind="control")
+    assert (metrics["accuracy"], metrics["correct"], metrics["class_labelled"]) == (95.0, 19, 20)
+    assert metrics["complete"] is False and metrics["missing_ids"] == ["s-19"]
+    assert metrics["statuses"]["missing"] == 1 and metrics["statuses"]["READY"] == 19
+    assert metrics["target"]["met"] is False
+    lost = next(item for item in metrics["misclassifications"] if item["scenario_id"] == "s-19")
+    assert lost["predicted"] is None
+    row = metrics["confusion"]["rows"][labels["s-19"]["class"]]
+    assert row[scoring.NO_CLASS] == 1, "отсутствие классификации учтено в матрице"
+    incidents = report.build_incidents(results, labels, [f"s-{i:02d}" for i in range(20)])
+    last = incidents[-1]
+    assert (last["scenario_id"], last["status"], last["outcome"], last["error"]) == ("s-19", None, "missing", "нет результата")
+    text = report.render_csv(incidents)
+    assert "s-19" in text and "missing" in text
+
+
+def test_partial_run_uses_saved_selected_ids_and_makes_no_acceptance_verdict():
+    labels = make_labels_20()
+    results = make_results_20(20, labels)[:3]
+    selected = [f"s-{i:02d}" for i in range(3)]
+    metrics = scoring.compute_metrics(results, labels, kind="control", expected_ids=selected)
+    assert metrics["partial"] is True and metrics["complete"] is True
+    assert metrics["accuracy"] == 100.0 and metrics["class_labelled"] == 3
+    assert metrics["target"] == {"met": False, "reason": "частичный прогон (--only): вывод о приёмке не делается"}
+    # Выбранный, но не выполненный сценарий остаётся в знаменателе и без флага прерывания.
+    metrics = scoring.compute_metrics(results[:2], labels, kind="control", expected_ids=selected)
+    assert metrics["accuracy"] == 66.7 and metrics["complete"] is False and metrics["missing_ids"] == ["s-02"]
+
+
+@pytest.mark.parametrize(
+    ("labels", "reason"),
+    [
+        ({f"s-{i:02d}": {"class": CLASSES[i % 4]} for i in range(19)}, "не сбалансирован"),
+        ({f"s-{i:02d}": {"class": "pipeline"} for i in range(20)}, "не сбалансирован"),
+        ({**{f"s-{i:02d}": {"class": CLASSES[i % 4]} for i in range(19)}, "s-19": {"refusal": True}}, "класс причины"),
+    ],
+)
+def test_control_report_is_rejected_for_unbalanced_or_unlabelled_set(labels, reason):
+    results = [{"scenario_id": key, "analysis_id": index + 1, "card": make_card()} for index, key in enumerate(labels)]
+    with pytest.raises(scoring.LabelError, match="контрольный отчёт отклонён"):
+        scoring.compute_metrics(results, labels, kind="control")
+    # Прогон должен был выполнить 20 сценариев, а метка у одного пропала — отказ, а не исключение из знаменателя.
+    full = make_labels_20()
+    results = make_results_20(20, full)
+    expected_ids = [f"s-{i:02d}" for i in range(20)]
+    without_one = {key: value for key, value in full.items() if key != "s-19"}
+    with pytest.raises(scoring.LabelError, match="нет эталонной метки"):
+        scoring.compute_metrics(results, without_one, kind="control", expected_ids=expected_ids)
+    # Тот же набор как отладочный отчёту не мешает: потерянная метка — не эталонный инцидент.
+    assert scoring.compute_metrics(results, without_one, expected_ids=expected_ids)["accuracy"] == 100.0
+
+
+def test_invalid_run_level_result_is_not_a_valid_answer():
+    """Карточка получена при невоспроизведённом окружении: результат недействителен, а не READY."""
+    card = make_card()
+    results = [make_result("s-00", card), make_result("s-01", card, error="fault_not_applied"),
+               make_result("s-02", card, error="delivery_error")]
+    assert [scoring.outcome_of(result) for result in results] == ["classified", "missing", "missing"]
+    metrics = scoring.compute_metrics(results, {"s-00": {"class": "resources"}, "s-01": {"class": "resources"},
+                                                "s-02": {"class": "resources"}})
+    assert metrics["statuses"]["missing"] == 2 and metrics["statuses"]["READY"] == 1
+    assert metrics["published_share"] == 33.3 and metrics["complete"] is False
+
+
+def test_rebuild_refuses_changed_labels_until_confirmed(tmp_path):
+    labels = make_labels_20()
+    results = make_results_20(16, labels)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "results.json").write_text(json.dumps({"meta": {"dataset": {"name": "x", "kind": "debug"}}, "results": results}),
+                                          encoding="utf-8")
+    first = report.write_reports(run_dir, labels)["metrics"]
+    assert first["labels_sha256"] == scoring.labels_fingerprint(labels)
+    again = report.write_reports(run_dir, labels)["metrics"]
+    assert again == first, "та же разметка — тот же результат"
+
+    changed = copy.deepcopy(labels)
+    changed["s-00"] = {"class": "config"}
+    assert scoring.labels_fingerprint(changed) != first["labels_sha256"]
+    with pytest.raises(scoring.LabelError, match="разметка изменилась"):
+        report.write_reports(run_dir, changed)
+    assert json.loads((run_dir / "metrics.json").read_text(encoding="utf-8"))["labels_sha256"] == first["labels_sha256"], (
+        "старый отчёт не пересчитан незаметно")
+    forced = report.write_reports(run_dir, changed, force=True)["metrics"]
+    assert forced["labels_sha256"] == scoring.labels_fingerprint(changed) and forced["correct"] == 15
+
+
+def test_markdown_names_missing_scenarios_and_cards_check(tmp_path):
+    labels = make_labels_20()
+    results = make_results_20(20, labels)[:18]
+    meta = {"dataset": {"name": "control", "kind": "control", "partial": False,
+                        "scenarios": [{"id": f"s-{i:02d}"} for i in range(20)]},
+            "existing_cards_check": {"checked": 172, "changed": [], "gone": [], "unchanged": True}}
+    metrics = scoring.compute_metrics(results, labels, kind="control", expected_ids=[f"s-{i:02d}" for i in range(20)])
+    metrics["labels_sha256"] = "abc123def456"
+    text = report.render_markdown(meta, metrics, report.build_incidents(results, labels, metrics["expected_ids"]))
+    assert "**неполный**" in text and "s-18, s-19" in text
+    assert "сверено 172 по отдельным запросам" in text and "abc123def456" in text
+    assert "Точность классификации: **90.0%** (18 из 20 инцидентов с эталонным классом)" in text
+    unverified = report.render_markdown({**meta, "existing_cards_check": None}, metrics, [])
+    assert "не проверены" in unverified

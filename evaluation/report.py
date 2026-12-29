@@ -56,12 +56,20 @@ def _modes_line(modes: dict | None) -> str:
     return ", ".join(f"{source}={mode}" for source, mode in (modes or {}).items()) or "—"
 
 
-def build_incidents(results: list[dict], labels: dict) -> list[dict]:
-    """По строке на инцидент: статус, исход, эталон, прогноз, корректность, обоснование."""
+def expected_ids_of(meta: dict) -> list[str] | None:
+    """ID сценариев, которые прогон должен был выполнить, — сохранённый список прогона."""
+    scenarios = (meta.get("dataset") or {}).get("scenarios")
+    return [item["id"] for item in scenarios] if scenarios else None
+
+
+def build_incidents(results: list[dict], labels: dict, expected_ids: list[str] | None = None) -> list[dict]:
+    """По строке на инцидент: статус, исход, эталон, прогноз, корректность, обоснование.
+
+    Ожидаемый сценарий без результата попадает в перечень как отсутствующий — в тех же разбивках,
+    что и в метриках.
+    """
     labels = scoring.normalize_labels(labels)
-    first: dict[str, dict] = {}
-    for result in results:  # повторы сценариев отбрасываются так же, как при расчёте метрик
-        first.setdefault(result.get("scenario_id"), result)
+    first, _ = scoring.align_results(results, expected_ids)
     incidents = []
     for scenario_id, result in first.items():
         label = labels.get(scenario_id)
@@ -82,7 +90,8 @@ def build_incidents(results: list[dict], labels: dict) -> list[dict]:
             "sources": _modes_line(result.get("source_modes")),
             "elapsed_ms": card.get("elapsed_ms"),
             "url": result.get("card_url"),
-            "error": result.get("error"),
+            # Ошибка уровня запуска (доставка, клиент, невоспроизведённое окружение) или «нет результата».
+            "error": result.get("error") if result.get("error") != "missing" else "нет результата",
             # Информационно: решение дежурного сохраняется отдельно и на оценку не влияет (R-06).
             "decision": decision.get("result") if isinstance(decision, dict) else None,
         })
@@ -146,14 +155,24 @@ def render_markdown(meta: dict, metrics: dict, incidents: list[dict]) -> str:
          f" отказы: {composition.get('refusal', 0)}, технические ошибки: {composition.get('technical_error', 0)}",
         f"- Тайм-аут анализа: {meta.get('per_analysis_timeout_s')} с",
         (f"- Исходные режимы источников возвращены: {'да' if meta.get('restored') else '**нет**'};"
-         f" существующие карточки не изменены: {meta.get('existing_cards_unchanged')}"),
+         f" {_cards_line(meta)}"),
+        f"- Разметка (хеш эталонных меток): {metrics.get('labels_sha256') or '—'}",
     ]
     if meta.get("fatal_error"):
         lines.append(f"- Прогон остановлен ошибкой: {meta.get('fatal_error')}")
     lines.append("")
 
     lines.append("## Итог")
-    lines.append(f"- Прогон: {'полный' if metrics.get('complete') else '**неполный** (есть сценарии без итога)'}")
+    if metrics.get("complete"):
+        state = "полный"
+    else:
+        state = "**неполный** (есть сценарии без результата или с тайм-аутом)"
+        if metrics.get("missing_ids"):
+            state += ": " + ", ".join(metrics["missing_ids"])
+    lines.append(f"- Прогон: {state}")
+    if metrics.get("partial"):
+        lines.append(f"- **Частичный прогон** (--only): {len(metrics.get('expected_ids') or [])} сценариев из набора;"
+                     " вывод о приёмке по нему не делается")
     accuracy = metrics.get("accuracy")
     accuracy_text = "н/д" if accuracy is None else f"{accuracy}%"
     lines.append(
@@ -162,7 +181,9 @@ def render_markdown(meta: dict, metrics: dict, incidents: list[dict]) -> str:
     )
     lines.append(f"- Совпадение с эталоном по всем меткам (match rate): {metrics.get('match_rate')}%")
     target = metrics.get("target")
-    if target is None:
+    if target is None and metrics.get("partial"):
+        lines.append("- Целевой показатель не оценивается: прогон частичный")
+    elif target is None:
         lines.append(f"- {DEBUG_TARGET_NOTE}")
     elif target.get("met"):
         lines.append("- Целевой показатель контрольного набора: **достигнут**")
@@ -225,7 +246,7 @@ def render_markdown(meta: dict, metrics: dict, incidents: list[dict]) -> str:
         ["Сценарий", "Итог", "Эталон", "Прогноз модели", "Верно", "Обоснование", "Источники", "мс", "Карточка", "Ошибка"],
         [[
             item["scenario_id"],
-            item.get("status") or ("тайм-аут" if item.get("outcome") == "timeout" else "нет карточки"),
+            item.get("status") or ("тайм-аут" if item.get("outcome") == "timeout" else "нет результата"),
             _title(item.get("expected")) if item.get("expected") else (item.get("label_kind") or "—"),
             _title(item.get("predicted")) if item.get("predicted") else NO_CLASS,
             {True: "да", False: "нет"}.get(item.get("correct"), "—"),
@@ -306,17 +327,50 @@ def _params_line(params: dict) -> str:
     return ", ".join(items) if items else "—"
 
 
-def write_reports(run_dir: Path, labels: dict) -> dict:
-    """Читает results.json и (пере)создаёт metrics.json, report.json, report.csv, report.md."""
+def _cards_line(meta: dict) -> str:
+    """Как сверены существующие карточки: по каждому ID отдельным запросом; не проверено — так и пишем."""
+    check = meta.get("existing_cards_check")
+    if check is None:
+        return "существующие карточки: **не проверены**"
+    if not check.get("checked"):
+        return "существующие карточки: до прогона их не было"
+    changed = check.get("changed") or []
+    gone = check.get("gone") or []
+    if changed or gone:
+        return (f"существующие карточки: **изменены** {', '.join(changed)}, пропали {', '.join(gone) or '—'}"
+                f" (сверено {check['checked']} по отдельным запросам)")
+    return f"существующие карточки не изменены (сверено {check['checked']} по отдельным запросам каждого ID)"
+
+
+def write_reports(run_dir: Path, labels: dict, *, force: bool = False) -> dict:
+    """Читает results.json и (пере)создаёт metrics.json, report.json, report.csv, report.md.
+
+    Хеш разметки записывается в отчёт; при пересборке изменение эталонов замечается: пока оно не
+    подтверждено (force), старый результат не пересчитывается по новым меткам незаметно.
+    """
     run_dir = Path(run_dir)
     meta, results = load_run(run_dir)
     kind = meta.get("dataset", {}).get("kind", "debug")
+    fingerprint = scoring.labels_fingerprint(labels)
+    metrics_path = run_dir / "metrics.json"
+    if metrics_path.is_file() and not force:
+        try:
+            previous = json.loads(metrics_path.read_text(encoding="utf-8")).get("labels_sha256")
+        except ValueError:
+            previous = None
+        if previous is not None and previous != fingerprint:
+            raise scoring.LabelError(
+                f"разметка изменилась с прошлой сборки отчёта (хеш был {previous}, стал {fingerprint}). "
+                "Чтобы пересчитать этот прогон по новым меткам, повторите с --force."
+            )
+    expected_ids = expected_ids_of(meta)
     metrics = scoring.compute_metrics(
-        results, labels, kind=kind, interrupted=bool(meta.get("interrupted"))
+        results, labels, kind=kind, interrupted=bool(meta.get("interrupted")), expected_ids=expected_ids
     )
-    meta = {**meta, "run_dir": str(run_dir),
+    metrics["labels_sha256"] = fingerprint
+    meta = {**meta, "run_dir": str(run_dir), "labels_sha256": fingerprint,
             "dataset": {**meta.get("dataset", {}), "composition": dataset_composition(results, labels)}}
-    incidents = build_incidents(results, labels)
+    incidents = build_incidents(results, labels, expected_ids)
     texts = {
         "metrics.json": json.dumps(metrics, ensure_ascii=False, indent=1) + "\n",
         "report.json": render_json(meta, metrics, incidents),

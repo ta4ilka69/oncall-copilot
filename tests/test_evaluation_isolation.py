@@ -168,6 +168,9 @@ class _NoopStand:
         self.applied: list[dict] = []
         self.restored = False
 
+    def check_environment(self, environment: dict) -> None:
+        pass  # как ComposeStand: воспроизводит любое допустимое окружение
+
     def apply(self, environment: dict) -> None:
         self.applied.append(dict(environment))
 

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import statistics
 from pathlib import Path
@@ -18,6 +19,11 @@ CLASS_CODES = {"pipeline": "pipeline", "dependency": "зависимость", "
 CLASS_ORDER = ("pipeline", "dependency", "resources", "config")
 NO_CLASS = "нет классификации"
 GROUNDING_REJECTED = ("contradicted", "unsupported")
+# Ошибки уровня запуска, после которых результат сценария недействителен: доставка не состоялась,
+# клиент сбойнул или окружение сценария не воспроизведено (например, источник должен был отказать).
+INVALID_RESULTS = ("delivery_error", "client_error", "fault_not_applied")
+CONTROL_CLASSES = 4
+CONTROL_PER_CLASS = 5
 
 
 class LabelError(ValueError):
@@ -64,6 +70,12 @@ def normalize_labels(raw: dict, *, where: str = "метки") -> dict:
     return labels
 
 
+def labels_fingerprint(labels: dict) -> str:
+    """Хеш нормализованной разметки: по нему пересборка отчёта замечает изменение эталонов."""
+    canonical = json.dumps(normalize_labels(labels), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
+
 def load_labels(path: str | Path) -> dict:
     """Читает файл эталонных меток и нормализует его."""
     try:
@@ -102,6 +114,8 @@ def outcome_of(result: dict) -> str:
     """
     if result.get("timed_out") or result.get("error") == "timeout":
         return "timeout"
+    if result.get("error") in INVALID_RESULTS:
+        return "missing"  # результат недействителен, даже если карточка и была получена
     card = result.get("card")
     if not card:
         return "missing"  # ошибка доставки или результат отсутствует
@@ -156,6 +170,43 @@ def _deduplicate(results: list[dict]) -> tuple[dict[str, dict], list[str]]:
     return first, repeats
 
 
+def align_results(results: list[dict], expected_ids: list[str] | None) -> tuple[dict[str, dict], list[str]]:
+    """Результаты по ID сценариев: первый вхождение, повторные прогонки отброшены.
+
+    Ожидаемые ID — список сценариев, которые прогон должен был выполнить. Любой ожидаемый сценарий
+    без строки результата получает отсутствующую строку: потерянный ответ не исчезает из отчёта.
+    """
+    first, repeats_ignored = _deduplicate(results)
+    expected = list(expected_ids) if expected_ids is not None else []
+    for scenario_id in expected:
+        if scenario_id not in first:
+            first[scenario_id] = {"scenario_id": scenario_id, "error": "missing", "delivered": False,
+                                  "timed_out": False, "card": None}
+    return first, repeats_ignored
+
+
+def validate_control_set(expected: list[str], labels: dict) -> None:
+    """Контрольный отчёт строится только по полному сбалансированному набору с эталонными классами."""
+    without_label = [scenario_id for scenario_id in expected if scenario_id not in labels]
+    if without_label:
+        raise LabelError("контрольный отчёт отклонён: нет эталонной метки для сценариев: "
+                         + ", ".join(without_label))
+    not_class = [scenario_id for scenario_id in expected if labels[scenario_id]["kind"] != "class"]
+    if not_class:
+        raise LabelError("контрольный отчёт отклонён: эталон контрольного инцидента — класс причины, "
+                         "а не отказ или техническая ошибка: " + ", ".join(not_class))
+    counts = {code: 0 for code in CLASS_ORDER}
+    for scenario_id in expected:
+        counts[labels[scenario_id]["class"]] += 1
+    wanted = {code: CONTROL_PER_CLASS for code in CLASS_ORDER}
+    if len(expected) != CONTROL_CLASSES * CONTROL_PER_CLASS or counts != wanted:
+        detail = ", ".join(f"{CLASS_CODES[code]}: {counts[code]}" for code in CLASS_ORDER)
+        raise LabelError(
+            f"контрольный отчёт отклонён: набор не сбалансирован — инцидентов {len(expected)}, по классам {detail};"
+            f" нужно {CONTROL_CLASSES * CONTROL_PER_CLASS} по {CONTROL_PER_CLASS} на класс"
+        )
+
+
 def _check_unique_analyses(results: list[dict]) -> None:
     """Дубликат analysis_id — ошибка данных прогона, метрики по таким результатам не считаются."""
     seen: dict = {}
@@ -173,12 +224,12 @@ def _check_unique_analyses(results: list[dict]) -> None:
 def _status_counts(first: dict[str, dict]) -> dict[str, int]:
     counts = {"READY": 0, "INSUFFICIENT": 0, "ERROR": 0, "missing": 0, "timeout": 0}
     for result in first.values():
-        if result.get("timed_out"):
+        if result.get("timed_out") or result.get("error") == "timeout":
             counts["timeout"] += 1
             continue
         card = result.get("card")
-        if card is None:
-            counts["missing"] += 1  # ошибка доставки или результат отсутствует
+        if card is None or result.get("error") in INVALID_RESULTS:
+            counts["missing"] += 1  # ошибка доставки, невоспроизведённое окружение или результат отсутствует
             continue
         status = card.get("status")
         if status in counts:
@@ -204,22 +255,30 @@ def _control_target(complete: bool, class_rows: list[dict], correct: int) -> dic
     return {"met": not problems, "reason": None if not problems else "; ".join(problems)}
 
 
-def compute_metrics(results: list[dict], labels: dict, *, kind: str = "debug", interrupted: bool = False) -> dict:
+def compute_metrics(
+    results: list[dict], labels: dict, *, kind: str = "debug", interrupted: bool = False,
+    expected_ids: list[str] | None = None,
+) -> dict:
     """Считает все метрики прогона. Чистая функция: только переданные данные, без файлов и сети.
 
-    labels — нормализованные метки из load_labels; kind — debug или control; interrupted —
-    прогон оборван (частичные результаты). Повторные id сценариев отбрасываются в пользу
-    первого вхождения, дубликат analysis_id — ошибка.
+    labels — нормализованные метки из load_labels; kind — debug или control; interrupted — прогон
+    оборван (частичные результаты). expected_ids — ID сценариев, которые прогон должен был выполнить
+    (сохранённый список прогона); без него ожидаемыми считаются все сценарии с метками. Ожидаемый
+    сценарий без результата входит в знаменатель как некорректный и попадает во все разбивки.
+    Повторные ID сценариев отбрасываются в пользу первого вхождения, дубликат analysis_id — ошибка.
+    Для контрольного набора отчёт строится только по полному сбалансированному набору меток;
+    частичный прогон (--only) помечается и вывода о приёмке не даёт.
     """
     _check_unique_analyses(results)
-    first, repeats_ignored = _deduplicate(results)
-    labels = normalize_labels(labels)  # принимает и файловый, и уже нормализованный вид
-    if interrupted:
-        # Оборванный прогон: сценарии без строки результата считаются отсутствующими (неполный прогон),
-        # входят в знаменатель как некорректные.
-        for scenario_id in labels:
-            if scenario_id not in first:
-                first[scenario_id] = {"scenario_id": scenario_id}
+    labels = normalize_labels(labels)
+    expected = list(expected_ids) if expected_ids is not None else list(labels)
+    # Частичный прогон: выбрана часть размеченных сценариев. ID без метки — не частичный прогон,
+    # а отсутствие эталона: для контрольного набора это ошибка.
+    partial = set(expected) < set(labels)
+    if kind == "control" and not partial:
+        validate_control_set(expected, labels)
+    first, repeats_ignored = align_results(results, expected)
+    missing_ids = [scenario_id for scenario_id in expected if outcome_of(first[scenario_id]) in ("missing", "timeout")]
     unlabelled = sorted(scenario_id for scenario_id in first if scenario_id not in labels)
 
     rows: list[dict] = []
@@ -293,21 +352,25 @@ def compute_metrics(results: list[dict], labels: dict, *, kind: str = "debug", i
     ready = 0
     for result in first.values():
         card = result.get("card") or {}
-        if card.get("status") == "READY":
+        if card.get("status") == "READY" and result.get("error") not in INVALID_RESULTS:
             ready += 1
         if isinstance(card.get("elapsed_ms"), int):
             times.append(card["elapsed_ms"])
 
     matched = sum(1 for row in rows if row["correct"])
-    complete = not interrupted and all(outcome not in ("missing", "timeout") for outcome in outcomes)
+    complete = not interrupted and not missing_ids
     target = None
     if kind == "control":
-        target = _control_target(complete, class_rows, correct)
+        target = ({"met": False, "reason": "частичный прогон (--only): вывод о приёмке не делается"}
+                  if partial else _control_target(complete, class_rows, correct))
 
     return {
         "kind": kind,
         "interrupted": interrupted,
         "complete": complete,
+        "partial": partial,
+        "expected_ids": expected,
+        "missing_ids": missing_ids,
         "scenarios": len(first),
         "labelled": len(rows),
         "unlabelled": unlabelled,

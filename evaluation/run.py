@@ -131,28 +131,41 @@ def cmd_run(args: argparse.Namespace) -> int:
         say(f"ОШИБКА: приложение недоступно: {exc}")
         return 2
 
-    # Метки читаются только здесь: результаты уже получены и сохранены (R-05).
-    metrics = None
+    # Итог прогона сообщается до чтения меток: результаты уже сохранены, стенд возвращён.
+    if not outcome.restored:
+        say("ОШИБКА: конфигурация стенда не возвращена к исходной")
+    if outcome.fatal:
+        say(f"ОШИБКА: прогон остановлен: {outcome.fatal}")
+    say(f"результаты сохранены: {outcome.run_dir / 'results.json'}")
+
+    # Метки читаются только здесь: результаты уже получены и сохранены (R-05). Отчёт считается
+    # собранным только после записи всех файлов; иначе — ненулевой код и инструкция для повторной сборки.
     try:
         labels = scoring.load_labels(labels_path)
         metrics = report.write_reports(outcome.run_dir, labels)["metrics"]
     except scoring.LabelError as exc:
-        say(f"метки не читаются ({exc}): отчёты не собраны, результаты сохранены в results.json")
-
-    statuses = (metrics or {}).get("statuses") or {}
-    accuracy = (metrics or {}).get("accuracy")
-    if metrics:
-        say(
-            f"итог: точность {'н/д' if accuracy is None else f'{accuracy}%'}; "
-            f"статусы READY/{statuses.get('READY', 0)} INSUFFICIENT/{statuses.get('INSUFFICIENT', 0)} "
-            f"ERROR/{statuses.get('ERROR', 0)}; прогон {'полный' if metrics['complete'] else 'неполный'}"
-        )
-    say(f"отчёт: {outcome.run_dir / 'report.md'}")
-    if not outcome.restored:
-        say("ОШИБКА: конфигурация стенда не возвращена к исходной")
+        say(f"ОШИБКА: отчёт не собран: {exc}")
+        say(f"Результаты сохранены в {outcome.run_dir / 'results.json'}.")
+        say(f"Чтобы собрать отчёт: python evaluation/run.py report {outcome.run_dir} --labels <файл меток>")
         return 2
-    if outcome.fatal:
-        say(f"ОШИБКА: прогон остановлен, сценарии без результата учтены как отсутствующие: {outcome.fatal}")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        say(f"ОШИБКА: отчёт не записан ({type(exc).__name__}: {exc}); результаты: {outcome.run_dir / 'results.json'}")
+        return 2
+
+    statuses = metrics.get("statuses") or {}
+    say(
+        f"итог: точность {'н/д' if metrics.get('accuracy') is None else f'{metrics["accuracy"]}%'}; "
+        f"статусы READY/{statuses.get('READY', 0)} INSUFFICIENT/{statuses.get('INSUFFICIENT', 0)} "
+        f"ERROR/{statuses.get('ERROR', 0)} без результата/{statuses.get('missing', 0)} "
+        f"тайм-аут/{statuses.get('timeout', 0)}; прогон {'полный' if metrics['complete'] else 'неполный'}"
+        + ("; частичный (--only)" if metrics.get("partial") else "")
+    )
+    for name in ("report.md", "report.json", "report.csv", "metrics.json"):
+        if not (outcome.run_dir / name).is_file():
+            say(f"ОШИБКА: отчёт не записан полностью, нет файла {name}")
+            return 2
+    say(f"отчёт: {outcome.run_dir / 'report.md'}")
+    if not outcome.restored or outcome.fatal:
         return 2
     if not outcome.complete_run:
         return 1
@@ -172,7 +185,11 @@ def cmd_report(args: argparse.Namespace) -> int:
     except scoring.LabelError as exc:
         say(f"ОШИБКА: {exc}")
         return 2
-    written = report.write_reports(run_dir, labels)
+    try:
+        written = report.write_reports(run_dir, labels, force=args.force)
+    except scoring.LabelError as exc:
+        say(f"ОШИБКА: {exc}")
+        return 2
     accuracy = written["metrics"]["accuracy"]
     say(f"отчёты пересобраны без обращения к модели: {run_dir / 'report.md'}")
     say(f"точность: {'н/д' if accuracy is None else f'{accuracy}%'}")
@@ -200,6 +217,8 @@ def build_parser() -> argparse.ArgumentParser:
     rep = subparsers.add_parser("report", help="пересобрать отчёты из каталога прогона")
     rep.add_argument("run_dir", help="каталог прогона с results.json")
     rep.add_argument("--labels", default=None, help="файл меток; по умолчанию evaluation/labels/<набор>.json")
+    rep.add_argument("--force", action="store_true",
+                     help="пересчитать по изменившейся разметке (иначе отчёт не пересобирается)")
     rep.set_defaults(func=cmd_report)
     return parser
 

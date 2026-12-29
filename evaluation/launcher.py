@@ -253,19 +253,39 @@ def dataset_id(scenarios: list[Scenario]) -> str:
 # --------------------------------------------------------------------------------------
 
 
+def claim_replay_path(path: Path) -> bool:
+    """Захватывает нейтральный файл за этим запуском; возвращает, создан ли каталог этим запуском.
+
+    Файл создаётся монопольно (x): существующий файл принадлежит не этому запуску — возможно, в тот же
+    путь пишет параллельный прогон или прошлый оборвался до очистки. В таком случае отказ до любых
+    действий со стендом; чужой файл не удаляется и не перезаписывается.
+    """
+    existed = path.parent.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open("x", encoding="utf-8"):
+            pass
+    except FileExistsError as exc:
+        raise LauncherError(
+            f"{path}: файл уже существует и не принадлежит этому запуску — возможно, идёт параллельный прогон. "
+            "Удалите его, если прошлая попытка оборвалась до очистки."
+        ) from exc
+    return not existed
+
+
 def write_replay_file(path: Path, data: dict) -> None:
     """Пишет исходные данные сценария в нейтральный файл (без имён сценариев и подсказок)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
-def remove_replay_file(path: Path) -> None:
-    """Удаляет нейтральный файл и каталог _evaluation, если он остался пуст."""
+def remove_replay_file(path: Path, created_dir: bool = False) -> None:
+    """Освобождает захваченный файл: удаляет его и пустой каталог, если каталог создан этим запуском."""
     try:
         path.unlink(missing_ok=True)
     except OSError:
         return
-    if path.parent.name == "_evaluation":
+    if created_dir:
         try:
             path.parent.rmdir()
         except OSError:
@@ -437,8 +457,36 @@ class ComposeStand:
     def _compose(self, args: tuple[str, ...], extra_env: dict, capture: bool = False) -> str:
         return run_compose(self.project_dir, list(args), extra_env, capture=capture)
 
+    # Ключи окружения сценария, которые обязаны попасть в итоговую конфигурацию Compose. Токен в перечень
+    # не входит: его значение не выводится и не сравнивается.
+    CONFIG_KEYS = ("PROMETHEUS_MODE", "PROMETHEUS_URL", "GITLAB_MODE", "GITLAB_URL", "REPLAY_FILE", "OLLAMA_URL")
+
+    def check_environment(self, environment: dict) -> None:
+        """Compose воспроизводит любой допустимый отказ окружения — ограничений нет."""
+
+    def verify_environment(self, environment: dict) -> None:
+        """Итоговая конфигурация Compose содержит переменные окружения сценария.
+
+        Compose может проигнорировать переданную переменную, если она не подставлена в docker-compose.yml:
+        тогда отказ источника не случился бы, а карточка выглядела бы как настоящая. Проверка до запуска.
+        """
+        expected = compose_env(environment)
+        try:
+            effective = json.loads(self._compose(("config", "--format", "json"), expected, capture=True))
+            effective = effective["services"]["copilot"]["environment"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise LauncherError("не удалось разобрать итоговую конфигурацию Compose (docker compose config)") from exc
+        # Сверяются только ключи, заданные окружением сценария; остальные берутся из stand/.env.
+        ignored = [key for key in self.CONFIG_KEYS if key in expected and str(effective.get(key)) != expected[key]]
+        if ignored:
+            raise LauncherError(
+                "Compose не подставляет переменные окружения: " + ", ".join(ignored)
+                + " — проверьте stand/docker-compose.yml (${...} в environment сервиса copilot)"
+            )
+
     def apply(self, environment: dict) -> None:
         """Перезапускает copilot с явными переменными; возвращает управление после готовности модели."""
+        self.verify_environment(environment)
         self._compose(("up", "-d", "--wait", "copilot"), compose_env(environment))
         wait_healthy(self.client, self.wait_timeout_s, self.progress)
 
@@ -483,7 +531,8 @@ class ExternalStand:
         self.client = client
         self.repo = repo
 
-    def apply(self, environment: dict) -> None:
+    def check_environment(self, environment: dict) -> None:
+        """Внешний режим не управляет стендом: отказы окружения объявляются до начала прогона."""
         faults = sorted(
             f"{key}={value}" for key, value in environment.items() if value != ENVIRONMENT_DEFAULTS[key]
         )
@@ -492,6 +541,9 @@ class ExternalStand:
                 "внешний режим (--base) не управляет окружением стенда, отказы источников недопустимы: "
                 + ", ".join(faults)
             )
+
+    def apply(self, environment: dict) -> None:
+        self.check_environment(environment)
 
     def restore(self) -> None:
         pass  # перезапусков не было — возвращать нечего
@@ -569,17 +621,42 @@ def make_run_dir(out_dir: Path, moment: datetime, set_name: str) -> Path:
     return run_dir
 
 
+# Содержимое карточки для сверки «не изменена»: без времени обработки и счётчика повторных доставок
+# (его меняет сам Alertmanager стенда, а не инструмент).
+CARD_KEYS = ("status", "model_answer", "grounding", "hypothesis", "explanation", "missing", "next_step",
+             "decision", "sources")
+
+
+def card_fingerprint(card: dict) -> str:
+    facts = [[fact.get("id"), fact.get("text"), fact.get("value")] for fact in card.get("facts") or []]
+    payload = {key: card.get(key) for key in CARD_KEYS}
+    payload["facts"] = facts
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
 def snapshot_cards(client: Client) -> dict:
-    """Снимок существующих карточек: id → статус и решение (для сверки «карточки не изменены»)."""
-    return {
-        str(card["id"]): {"status": card.get("status"), "decision": card.get("decision")}
-        for card in client.get("/api/alerts")
-    }
+    """Снимок существующих карточек по отдельным запросам: id → отпечаток содержимого.
+
+    Список отдаёт лишь последние 50 карточек, поэтому наибольший ID берётся из него, а затем опрашивается
+    каждый ID до него: ответ 404 означает, что карточки с таким ID нет.
+    """
+    top = max((int(card["id"]) for card in client.get("/api/alerts")), default=0)
+    snapshot: dict[str, str] = {}
+    for card_id in range(1, top + 1):
+        try:
+            snapshot[str(card_id)] = card_fingerprint(client.get(f"/api/alerts/{card_id}"))
+        except ClientError as exc:
+            if "HTTP 404" not in str(exc):
+                raise
+    return snapshot
 
 
-def cards_unchanged(before: dict, after: dict) -> bool:
-    """Сверка по пересечению: карточки, видимые в обоих списках, не изменились."""
-    return all(after[card_id] == state for card_id, state in before.items() if card_id in after)
+def cards_unchanged(before: dict, after: dict) -> dict:
+    """Сверка по всем снятым ID. Пустой снимок — карточек до прогона не было, проверка не выполнялась."""
+    changed = sorted(card_id for card_id, mark in before.items() if card_id in after and after[card_id] != mark)
+    gone = sorted(card_id for card_id in before if card_id not in after)
+    return {"checked": len(before), "changed": changed, "gone": gone,
+            "unchanged": bool(before) and not changed and not gone}
 
 
 def source_modes_from_card(card: dict | None) -> dict | None:
@@ -615,9 +692,31 @@ def _base_result(scenario: Scenario) -> dict:
         "analysis_id": None,
         "card_url": None,
         "repeat_check": None,
+        "source_check": None,
         "card": None,
         "source_modes": None,
     }
+
+
+def verify_sources(result: dict, environment: dict) -> dict:
+    """Статусы источников карточки соответствуют окружению сценария, от отказавших фактов нет.
+
+    Одного итога INSUFFICIENT мало: отказ мог не воспроизвестись (например, Compose проигнорировал адрес).
+    Проверяются реальные статусы источников карточки и факты в ней.
+    """
+    card = result.get("card")
+    if not card:
+        return {"ok": True, "problems": [], "checked": False}
+    sources = {source.get("source"): source.get("status") for source in card.get("sources") or []}
+    fact_sources = {fact.get("source") for fact in card.get("facts") or []}
+    problems = []
+    for source in ("prometheus", "gitlab"):
+        expected = "error" if environment.get(source) == "down" else "ok"
+        if sources.get(source) != expected:
+            problems.append(f"{source}: статус {sources.get(source)!r}, ожидался «{expected}»")
+        if expected == "error" and source in fact_sources:
+            problems.append(f"{source}: источник отказал, но в карточке есть его факты")
+    return {"ok": not problems, "problems": problems, "checked": True}
 
 
 def _deliver(client: Client, payload: dict) -> tuple[dict | None, str | None, str | None]:
@@ -686,6 +785,10 @@ def _execute_scenario(scenario: Scenario, client: Client, timeout_s: float, resu
     if card is not None and card.get("status") in TERMINAL_STATUSES:
         # Повторная доставка проверяется только после конечного статуса и не запускает второй анализ.
         result["repeat_check"] = repeat_delivery_check(client, payload, item["id"])
+        result["source_check"] = verify_sources(result, scenario.environment)
+        if not result["source_check"]["ok"]:
+            # Итог получен при другом окружении: результат сценария недействителен.
+            result["error"], result["error_detail"] = "fault_not_applied", "; ".join(result["source_check"]["problems"])
 
 
 def _scenario_line(result: dict) -> str:
@@ -695,6 +798,8 @@ def _scenario_line(result: dict) -> str:
     card = result.get("card") or {}
     hypothesis_class = (card.get("hypothesis") or {}).get("class") or "—"
     tail = " ТАЙМ-АУТ" if result["timed_out"] else ""
+    if result.get("error") == "fault_not_applied":
+        tail += " ИСТОЧНИКИ НЕ СОВПАЛИ: " + str(result.get("error_detail"))
     repeat = result.get("repeat_check") or {}
     return (
         f"{result['scenario_id']}: {card.get('status')} за {card.get('elapsed_ms')} мс, "
@@ -726,8 +831,10 @@ def run_set(
 ) -> RunOutcome:
     """Прогоняет набор последовательно: подготовка данных → webhook → ожидание итога → сохранение.
 
-    Ошибка одного сценария не останавливает остальные; в finally удаляется нейтральный файл,
-    стенд возвращается к исходной конфигурации и пишется results.json — даже при прерывании.
+    До любых действий со стендом проверяются ограничения режима (внешний режим не делает отказов)
+    и захватывается нейтральный файл. Ошибка одного сценария не останавливает остальные; стенд
+    возвращается к исходной конфигурации, пишется results.json — даже при прерывании, — и только
+    созданный этим запуском файл удаляется.
     """
     say = progress or (lambda _: None)
     manifest = load_manifest(Path(manifest_path))
@@ -739,7 +846,36 @@ def run_set(
         if absent:
             raise LauncherError(f"в наборе нет сценариев: {', '.join(absent)}")
         scenarios = [scenario for scenario in scenarios if scenario.id in set(wanted)]
+    for scenario in scenarios:
+        stand.check_environment(scenario.environment)
+
     replay_path = Path(replay_path)
+    created_dir = claim_replay_path(replay_path)
+    try:
+        return _run_scenarios(
+            manifest, scenarios, stand, client, replay_path, out_dir, timeout_s, say, ollama_url,
+            partial=bool(only), created_dir=created_dir,
+        )
+    finally:
+        # Удаляется только файл, созданный этим запуском (захвачен монопольно выше).
+        remove_replay_file(replay_path, created_dir)
+
+
+def _run_scenarios(
+    manifest: dict,
+    scenarios: list[Scenario],
+    stand,
+    client: Client,
+    replay_path: Path,
+    out_dir,
+    timeout_s: float,
+    say,
+    ollama_url: str,
+    *,
+    partial: bool,
+    created_dir: bool,
+) -> RunOutcome:
+    """Тело прогона после захвата нейтрального файла; вызывается только из run_set."""
     started = datetime.now(timezone.utc)
     run_dir = make_run_dir(Path(out_dir), started, manifest["name"])
     say(f"каталог прогона: {run_dir}")
@@ -775,12 +911,11 @@ def run_set(
         interrupted, fatal = True, f"{type(exc).__name__}: {exc}"[:500]
         say(f"прогон остановлен: {fatal}")
     finally:
-        remove_replay_file(replay_path)
         restored, modes_after = _restore_and_verify(stand, modes_before)
         try:
-            unchanged: bool | None = cards_unchanged(cards_before, snapshot_cards(client))
+            cards_check: dict | None = cards_unchanged(cards_before, snapshot_cards(client))
         except ClientError:
-            unchanged = None
+            cards_check = None
         try:
             fingerprint = stand.fingerprint()
         except Exception as exc:  # отпечаток полезен, но не обязателен
@@ -795,6 +930,8 @@ def run_set(
                 "kind": manifest["kind"],
                 "id": dataset_id(scenarios),
                 "count": len(scenarios),
+                # Частичный прогон (--only): выбранные ID сохранены, вывод о приёмке по нему не делается.
+                "partial": partial,
                 "scenarios": [
                     {"id": scenario.id, "input": scenario.input, "environment": dict(scenario.environment)}
                     for scenario in scenarios
@@ -811,7 +948,9 @@ def run_set(
             "modes_before": modes_before,
             "modes_after": modes_after,
             "restored": restored,
-            "existing_cards_unchanged": unchanged,
+            # Сверка существующих карточек по отдельному запросу каждого ID; None — проверить не удалось.
+            "existing_cards_check": cards_check,
+            "existing_cards_unchanged": None if cards_check is None else cards_check["unchanged"],
             "interrupted": interrupted,
             "fatal_error": fatal,
             "per_analysis_timeout_s": timeout_s,
@@ -822,5 +961,9 @@ def run_set(
             json.dumps({"meta": meta, "results": results}, ensure_ascii=False, indent=1), encoding="utf-8"
         )
         say(f"результаты: {run_dir / 'results.json'}")
-    complete = not interrupted and all(result["delivered"] and not result["timed_out"] for result in results)
-    return RunOutcome(meta=meta, results=results, run_dir=run_dir, complete_run=complete, restored=restored, fatal=fatal)
+    complete = not interrupted and all(
+        result["delivered"] and not result["timed_out"] and result["error"] is None for result in results
+    )
+    return RunOutcome(
+        meta=meta, results=results, run_dir=run_dir, complete_run=complete, restored=restored, fatal=fatal
+    )

@@ -92,7 +92,8 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://oncall:oncall@db:5432/oncall
       PROMETHEUS_MODE: ${PROMETHEUS_MODE:-live}
-      PROMETHEUS_URL: http://prometheus:9090
+      # Адрес источника можно переопределить (инструмент оценки имитирует отказ недоступным адресом).
+      PROMETHEUS_URL: ${PROMETHEUS_URL:-http://prometheus:9090}
       GITLAB_MODE: ${GITLAB_MODE:-replay}
       GITLAB_URL: ${GITLAB_URL:-http://gitlab-mock:8080}
       GITLAB_PROJECT: ${GITLAB_PROJECT:-payment}

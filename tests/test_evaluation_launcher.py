@@ -8,6 +8,7 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -66,6 +67,14 @@ class BridgeClient:
         return self._call(call())
 
 
+def write_input(tmp_path: Path, scenario_id: str) -> str:
+    """Файл исходных данных сценария (только формат replay) и путь к нему от корня репозитория."""
+    path = tmp_path / f"{scenario_id}.json"
+    path.write_text(json.dumps({"alertname": "HighHttp5xx", "prometheus": {"15m": {"http_5xx_pct": 10}, "60m": {}},
+                                "gitlab": []}), encoding="utf-8")
+    return str(path)
+
+
 class NoopStand:
     """Замена ComposeStand для приложения в процессе: окружение уже задано фикстурой."""
 
@@ -73,6 +82,9 @@ class NoopStand:
         self.client = client
         self.applied: list[dict] = []
         self.restored = False
+
+    def check_environment(self, environment: dict) -> None:
+        pass  # как ComposeStand: воспроизводит любое допустимое окружение
 
     def apply(self, environment: dict) -> None:
         self.applied.append(dict(environment))
@@ -257,12 +269,113 @@ def test_dataset_id_is_order_independent(tmp_path):
     assert launcher.dataset_id([first, second]) != launcher.dataset_id([changed, second])
 
 
-def test_remove_replay_file_removes_empty_dir(tmp_path):
+def test_release_removes_only_what_the_run_created(tmp_path):
     replay = tmp_path / "_evaluation" / "current.json"
     replay.parent.mkdir()
     replay.write_text("{}", encoding="utf-8")
-    launcher.remove_replay_file(replay)
+    launcher.remove_replay_file(replay, created_dir=True)
     assert not replay.exists() and not replay.parent.exists()
+
+    replay.parent.mkdir()  # каталог существовал до запуска — его не трогаем
+    replay.write_text("{}", encoding="utf-8")
+    launcher.remove_replay_file(replay, created_dir=False)
+    assert not replay.exists() and replay.parent.exists()
+
+
+def test_claim_is_exclusive_and_never_touches_a_foreign_file(tmp_path):
+    replay = tmp_path / "dev" / "_evaluation" / "current.json"
+    assert launcher.claim_replay_path(replay) is True, "каталог создан этим запуском"
+    assert replay.exists() and replay.read_text(encoding="utf-8") == ""
+    with pytest.raises(launcher.LauncherError, match="уже существует"):
+        launcher.claim_replay_path(replay), "параллельный прогон в тот же путь не начинается"
+    launcher.write_replay_file(replay, {"a": 1})
+    assert json.loads(replay.read_text(encoding="utf-8")) == {"a": 1}
+
+    foreign = tmp_path / "user.json"
+    foreign.write_text('{"keep": 42}', encoding="utf-8")
+    with pytest.raises(launcher.LauncherError, match="уже существует"):
+        launcher.claim_replay_path(foreign)
+    assert foreign.read_text(encoding="utf-8") == '{"keep": 42}', "чужой файл не перезаписан и не удалён"
+
+
+def test_verify_sources_checks_real_statuses_and_facts():
+    def card(sources, fact_sources):
+        return {"card": {"sources": [{"source": s, "status": st} for s, st in sources],
+                         "facts": [{"source": s} for s in fact_sources]}}
+
+    ok = launcher.verify_sources(card([("prometheus", "error"), ("gitlab", "ok")], ["gitlab"]),
+                                 {"prometheus": "down", "gitlab": "replay"})
+    assert ok == {"ok": True, "problems": [], "checked": True}
+    # Источник должен был отказать, но ответил: итог карточки при таком окружении недействителен.
+    silent = launcher.verify_sources(card([("prometheus", "ok"), ("gitlab", "ok")], ["prometheus", "gitlab"]),
+                                     {"prometheus": "down", "gitlab": "replay"})
+    assert silent["ok"] is False and any("prometheus: статус 'ok'" in p for p in silent["problems"])
+    leaked = launcher.verify_sources(card([("prometheus", "error")], ["prometheus"]), {"prometheus": "down"})
+    assert leaked["ok"] is False and any("есть его факты" in p for p in leaked["problems"])
+    assert launcher.verify_sources({"card": None}, {})["checked"] is False
+
+
+def test_compose_config_is_verified_before_apply_without_printing_secrets(monkeypatch, tmp_path):
+    stand = launcher.ComposeStand(launcher.Client("http://127.0.0.1:9"), repo=tmp_path)
+    stand.client = Mock()
+    seen = []
+
+    def compose(args, extra_env, capture=False):
+        seen.append(dict(extra_env))
+        if "config" in args:
+            effective = {key: value for key, value in extra_env.items() if key != "PROMETHEUS_URL"}
+            effective.update(PROMETHEUS_URL="http://prometheus:9090", GITLAB_TOKEN="fault")
+            return json.dumps({"services": {"copilot": {"environment": effective}}})
+        return ""
+
+    monkeypatch.setattr(stand, "_compose", compose)
+    with pytest.raises(launcher.LauncherError, match="PROMETHEUS_URL") as caught:
+        stand.apply({"prometheus": "down"})
+    assert "fault" not in str(caught.value), "значение токена не попадает в сообщение"
+    assert seen and "up" not in str(seen), "перезапуск не выполняется, пока конфигурация не подтверждена"
+
+    def good(args, extra_env, capture=False):
+        if "config" in args:
+            return json.dumps({"services": {"copilot": {"environment": dict(extra_env)}}})
+        return ""
+
+    monkeypatch.setattr(stand, "_compose", good)
+    monkeypatch.setattr(launcher, "wait_healthy", lambda *args, **kwargs: {"status": "ok"})
+    stand.apply({"prometheus": "down"})
+    assert stand.check_environment({"prometheus": "down"}) is None
+
+
+def test_cards_snapshot_uses_per_id_requests_and_reports_coverage():
+    client = Mock()
+    client.get.side_effect = lambda path: (
+        [{"id": 3}, {"id": 1}] if path == "/api/alerts"
+        else {"id": int(path.rsplit("/", 1)[1]), "status": "READY", "facts": [{"id": "F1", "text": "x", "value": 1.0}],
+              "elapsed_ms": 5, "alert": {"repeat_count": 0}}
+    )
+    before = launcher.snapshot_cards(client)
+    assert sorted(before) == ["1", "2", "3"] and client.get.call_count == 1 + 3
+    assert launcher.cards_unchanged(before, dict(before)) == {"checked": 3, "changed": [], "gone": [], "unchanged": True}
+    after = dict(before)
+    after["2"] = "changed"
+    del after["3"]
+    result = launcher.cards_unchanged(before, after)
+    assert result["unchanged"] is False and result["changed"] == ["2"] and result["gone"] == ["3"]
+    assert launcher.cards_unchanged({}, {})["unchanged"] is False, "пустая сверка — не «не изменены»"
+
+
+def test_external_mode_refuses_faults_before_any_action(tmp_path):
+    manifest = tmp_path / "set.json"
+    manifest.write_text(json.dumps({"name": "x", "kind": "debug", "scenarios": [
+        {"id": "a", "input": write_input(tmp_path, "a")},
+        {"id": "b", "input": write_input(tmp_path, "b"), "environment": {"prometheus": "down"}},
+    ]}), encoding="utf-8")
+    replay = tmp_path / "neutral.json"
+    client = Mock()
+    stand = launcher.ExternalStand(client)
+    with pytest.raises(launcher.LauncherError, match="внешний режим"):
+        launcher.run_set(manifest_path=manifest, client=client, stand=stand, replay_path=replay, out_dir=tmp_path / "runs")
+    assert not replay.exists() and not (tmp_path / "runs").exists()
+    assert not client.mock_calls, "ни одного обращения к приложению до отказа"
 
 
 async def test_wait_worker_idle_passes_quickly(stand):
