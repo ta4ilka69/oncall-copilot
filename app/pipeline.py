@@ -1,13 +1,13 @@
 """Обработка одного анализа: сбор фактов → сохранение → одно обращение к модели → проверка → публикация."""
 from __future__ import annotations
 
+import json
 import logging
 from typing import Iterable
 
 from sqlalchemy import delete, select, update
 
 from .collectors import collect_all
-from .collectors.types import SourceResult
 from .config import (
     STATUS_COLLECTING,
     STATUS_ERROR,
@@ -20,7 +20,7 @@ from .context import AppContext
 from .db import from_db, to_db, utcnow
 from .facts import FactDraft, build_fact_drafts, source_notes
 from .llm import prompt as model_prompt
-from .llm.grounding import SUPPORTED, Grounding, check as check_grounding
+from .llm.grounding import SUPPORTED, UNSUPPORTED, Grounding, check as check_grounding
 from .llm.ollama import ModelError, chat
 from .llm.validate import Outcome, evaluate
 from .models import Analysis, Fact, Hypothesis, SourceStatus
@@ -79,7 +79,8 @@ async def process_analysis(ctx: AppContext, analysis_id: int) -> None:
 
     # 4. Ровно один вызов модели. Ответ не исправляется повторным запросом.
     messages = model_prompt.build_messages(alertname, service, starts_at, results, drafts)
-    has_candidates = bool(model_prompt.build_candidates(drafts, starts_at, alertname))
+    # Причины, реально предложенные модели в этом запросе, — по ним проверяется её выбор.
+    offered = {c["cause"]: c["fact_ids"] for c in json.loads(messages[1]["content"])["candidates"]}
     raw, version, params, error = None, None, None, None
     try:
         reply = await chat(ctx.settings, messages)
@@ -87,19 +88,12 @@ async def process_analysis(ctx: AppContext, analysis_id: int) -> None:
     except ModelError as exc:
         error = str(exc)
 
+    # Последствия сбоя вызова и невалидного ответа — ошибка анализа (FR-05); отказ модели (insufficient)
+    # и отсутствие фактов до вызова — «недостаточно данных» (R-07).
     outcome = evaluate(raw, {draft.key for draft in drafts}, error)
     model_answer: dict | None = None
     grounding: Grounding | None = None
-    if not has_candidates:
-        # Ни один факт не подтверждает ни одну причину, поэтому обоснованная гипотеза невозможна (R-07)
-        # независимо от ответа модели. Модель нужна здесь только для формулировок «чего не хватает» и
-        # «что проверить»: её корректный отказ используется, остальное (готовая причина вне списка
-        # кандидатов, невалидный ответ, недоступность модели) на итог не влияет. Исходный ответ сохранён.
-        answered_refusal = outcome.status == STATUS_INSUFFICIENT
-        outcome = refusal_outcome(outcome, results)
-        if not answered_refusal:
-            log.warning("анализ %d: кандидатов нет, ответ модели не используется — опубликован отказ", analysis_id)
-    elif outcome.status == STATUS_READY:
+    if outcome.status == STATUS_READY:
         # Исходный ответ модели сохраняется как есть; оценка точности идёт по его классу.
         model_answer = {
             "class": outcome.hypothesis_class,
@@ -111,9 +105,25 @@ async def process_analysis(ctx: AppContext, analysis_id: int) -> None:
         grounding = check_grounding(
             outcome.cause, outcome.fact_ids, {draft.key: draft for draft in drafts}, reference, alertname
         )
+        if outcome.cause not in offered:
+            # Причину, которой не было в списке кандидатов, сервер модели не предлагал. Если процитированные
+            # факты ей ещё и противоречат, показываем именно противоречие; если ни один не относится —
+            # называем причину отказа: такой причины не было среди предложенных. Выбор модели не заменяется
+            # «правильным», исходный ответ и факты сохранены.
+            if grounding.status == SUPPORTED:  # подтверждения без кандидата быть не должно — защита от расхождения
+                grounding.status = UNSUPPORTED
+                grounding.supports, grounding.text = [], None
+                grounding.unrelated = list(outcome.fact_ids)
+            if grounding.status == UNSUPPORTED:
+                grounding.reason = (f"модель назвала причину «{grounding.title}», которой не было "
+                                    "в списке возможных причин по фактам анализа")
+            log.warning("анализ %d: причина «%s» вне списка кандидатов — ответ отклонён (%s)",
+                        analysis_id, outcome.cause, grounding.status)
         if grounding.status == SUPPORTED:
             # Публикуется класс модели и текст, собранный из фактов, прошедших проверку.
             outcome = Outcome(STATUS_READY, outcome.hypothesis_class, grounding.text, grounding.supports, outcome.cause)
+        elif grounding.reason:
+            outcome = Outcome(STATUS_ERROR, explanation="Ответ модели не прошёл проверку: " + grounding.reason)
         else:
             outcome = Outcome(
                 STATUS_ERROR,
@@ -149,28 +159,6 @@ def _fact_rows(analysis_id: int, drafts: Iterable[FactDraft]) -> list[Fact]:
         )
         for draft in drafts
     ]
-
-
-def refusal_outcome(outcome: Outcome, results: list[SourceResult]) -> Outcome:
-    """Итог «недостаточно данных» при пустом списке кандидатов.
-
-    Корректный отказ модели даёт формулировки missing и next_step; любой другой ответ заменяется
-    пояснением сервера. Пояснение всегда называет причину итога и упоминает сохранённый ответ модели,
-    если он был не отказом.
-    """
-    unavailable = [f"{result.title}: {result.reason}" for result in results if result.status != "ok"]
-    explanation = "Фактов недостаточно для обоснованной гипотезы: ни один факт не указывает на возможную причину."
-    if outcome.status != STATUS_INSUFFICIENT:
-        explanation += " Модель предложила свой вариант, но он не опирается на факты и не опубликован; исходный ответ сохранён."
-    if outcome.status == STATUS_INSUFFICIENT:
-        return Outcome(STATUS_INSUFFICIENT, explanation=explanation, missing=outcome.missing, next_step=outcome.next_step)
-    return Outcome(
-        STATUS_INSUFFICIENT,
-        explanation=explanation,
-        missing="Ни один факт не содержит признака возможной причины"
-        + (": " + "; ".join(unavailable) if unavailable else ""),
-        next_step="Проверить вручную состояние ресурсов, внешних зависимостей и последние деплои сервиса.",
-    )
 
 
 async def publish(

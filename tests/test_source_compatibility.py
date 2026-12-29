@@ -17,8 +17,6 @@ import pytest
 from app import net
 from app.collectors import collect_all
 from app.collectors.gitlab import iso
-from app.db import parse_iso
-from app.llm import grounding as g
 from app.facts import build_fact_drafts
 from app.llm.prompt import build_candidates, build_messages
 from conftest import alert_payload, make_settings, send_and_wait
@@ -183,15 +181,10 @@ async def test_failed_build_is_not_published_as_cause_of_service_outage(stand_fa
     net.set_transport_override("model", httpx.MockTransport(handler))
     _, card = await send_and_wait(stand.client)
 
-    # Кандидатов нет вовсе, поэтому ссылка модели на сборку не публикуется и класс не присваивается:
-    # итог — недостаток данных (R-07). Прямая ссылка на событие при проверке обоснования противоречит причине.
-    assert card["status"] == "INSUFFICIENT" and card["hypothesis"] is None and card["model_answer"] is None
-    assert card["facts"], "факты сохранены"
-    build_fact = next(f for f in card["facts"] if f["source"] == "gitlab")
-    from app.facts import FactDraft
-    draft = FactDraft(source="gitlab", time_label=build_fact["period"], text=build_fact["text"], key=build_fact["id"],
-                      kind=build_fact["event"]["kind"], status=build_fact["event"]["status"], detail=build_fact["event"]["detail"],
-                      finished_at=parse_iso(build_fact["event"]["finished_at"]))
-    rejected = g.check("pipeline_failure", [draft.key], {draft.key: draft}, parse_iso(card["reference_at"]), "HighHttp5xx")
-    assert rejected.status == g.CONTRADICTED
-    assert "упавшая сборка не меняет работающий сервис" in rejected.contradictions[0]["reason"]
+    # Сборка не кандидат для сбоя сервиса, поэтому ссылка модели на неё не публикуется: итог — ошибка
+    # анализа (FR-05), выбор модели сохранён как есть, причина отклонения названа.
+    assert card["status"] == "ERROR" and card["hypothesis"] is None
+    assert card["model_answer"]["class"] == "pipeline", "класс модели сохранён — по нему считается точность"
+    assert card["grounding"]["status"] == "contradicted"
+    assert "упавшая сборка не меняет работающий сервис" in card["grounding"]["contradictions"][0]["reason"]
+    assert "не подтверждается фактами" in card["explanation"] and card["facts"], "факты сохранены"

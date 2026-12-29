@@ -52,6 +52,8 @@ class Grounding:
     unrelated: list[str] = field(default_factory=list)
     # Текст гипотезы, собранный из проверенных значений; только при supported.
     text: str | None = None
+    # Причина отклонения целиком, когда она не сводится к отдельному факту (причина вне списка кандидатов).
+    reason: str | None = None
 
     @property
     def title(self) -> str:
@@ -59,6 +61,8 @@ class Grounding:
 
     def summary(self) -> str:
         """Причина отклонения для карточки."""
+        if self.reason:
+            return self.reason
         parts = [f"{item['id']} — {item['reason']}" for item in self.contradictions]
         if self.status == UNSUPPORTED:
             return f"ни один из процитированных фактов ({', '.join(self.unrelated) or 'нет'}) не относится к причине «{self.title}»"
@@ -73,6 +77,7 @@ class Grounding:
             "supports": self.supports,
             "contradictions": self.contradictions,
             "unrelated": self.unrelated,
+            "reason": self.reason,
         }
 
 
@@ -139,7 +144,7 @@ def evidence_rank(cause_code: str, draft: FactDraft, reference: datetime) -> flo
         return 4.0
     if rule.kind == "growth":
         return 3.0
-    if cause.style in ("limit", "average"):
+    if rule.style in ("limit", "average"):
         return 4.0 if draft.value >= AT_LIMIT_PCT else 2.5
     return 2.0 + min(draft.value / rule.threshold - 1.0, 1.0)
 
@@ -191,6 +196,12 @@ def _verdict(
     if cause.event is not None:
         if draft.source != SOURCE_GITLAB:
             return UNSUPPORTED, None
+        # Событие с конкретной причиной (ошибка настройки, runner, .gitlab-ci.yml) не обосновывает
+        # общий сбой: для него такой кандидат не предлагался, и подтверждением он не становится.
+        specific = _specific_event_cause(draft, reference, siblings, alertname) if cause.code == "pipeline_failure" else None
+        if specific is not None:
+            return CONTRADICTED, (f"событие точнее описывается причиной «{CAUSES[specific].title}»"
+                                  " и общий сбой pipeline не обосновывает")
         return _event_verdict(cause.event, draft, reference, alertname)
     if draft.source == SOURCE_GITLAB or draft.metric is None or draft.value is None:
         return UNSUPPORTED, None
@@ -298,6 +309,17 @@ def _windows(drafts: list[FactDraft]) -> list[FactDraft]:
     return sorted(drafts, key=lambda d: (d.window or ""))
 
 
+def _by_metric(drafts: list[FactDraft]) -> list[list[FactDraft]]:
+    """Группы фактов по метрике в порядке появления; внутри группы короткое окно первым.
+
+    Разные метрики не склеиваются: сравнение двух окон имеет смысл только для одной метрики.
+    """
+    groups: dict[str, list[FactDraft]] = {}
+    for draft in _windows(drafts):
+        groups.setdefault(draft.metric or "", []).append(draft)
+    return list(groups.values())
+
+
 def _value(draft: FactDraft) -> str:
     return format_number(draft.value) + (f" {draft.unit}" if draft.unit else "")
 
@@ -307,7 +329,7 @@ def _estimate(draft: FactDraft) -> str:
 
 
 def _events_phrase(subject: str, own: list[FactDraft]) -> str:
-    """Счётчик событий: за окно — число или оценка прироста; для остальных окон добавляется через запятую."""
+    """Счётчик событий одной метрики: окно берётся у каждого факта, остальные окна добавляются через запятую."""
     first, rest = own[0], own[1:]
     named = subject[0].lower() + subject[1:]
     text = f"{window_phrase(first.window or SHORT_WINDOW).capitalize()} зафиксированы {named} — {_estimate(first)}"
@@ -319,45 +341,76 @@ def _events_phrase(subject: str, own: list[FactDraft]) -> str:
 def phrase(cause: Cause, supporting: list[FactDraft], reference: datetime, siblings=None) -> str:
     """Краткая фраза из проверенных значений; никаких утверждений сверх фактов.
 
+    Период берётся из окна каждого факта: значение за час не выдаётся за последние 15 минут.
+    Подтверждённые факты группируются по метрике, каждая группа описывается отдельно.
     siblings — та же метрика за другое окно: для причины-роста в фразу попадает база за час.
     """
     if cause.event is not None:
         return _event_phrase(cause, supporting[0], reference)
     own = [d for d in supporting if any(rule.matches(d.metric) for rule in cause.primary)]
     extra = [d for d in supporting if d not in own]
-    first = _windows(own)[0]
-    # Имя компонента в subject — про стендовую метрику; для другой метрики берём её собственное название.
-    subject = cause.subject if any(rule.example == first.metric for rule in cause.primary) else _title(first)
-    if cause.style == "events":
-        return _events_phrase(subject, _windows(own))
-    if cause.style == "down":
-        return f"{subject} {window_phrase(SHORT_WINDOW)} — {_value(_windows(own)[0])}: зависимый компонент не отвечал."
-    if cause.style == "latency":
-        return _latency_phrase(subject, _windows(own), siblings)
-    text = _metric_phrase(cause, subject, _windows(own))
-    if extra:
-        text += " " + _events_phrase("Завершения payment по OOM", _windows(extra))
-    return text
+    sentences = [_metric_sentence(cause, group, siblings) for group in _by_metric(own)]
+    sentences.extend(_count_sentence(cause, group) for group in _by_metric(extra))
+    return " ".join(sentences)
 
 
-def _latency_phrase(subject: str, own: list[FactDraft], siblings) -> str:
-    text = f"{subject} выросла: {_value(own[0])} {window_phrase(SHORT_WINDOW)}"
-    base = (siblings or {}).get((own[0].metric, LONG_WINDOW))
-    if base is not None:
-        text += f" против {_value(base)} {window_phrase(LONG_WINDOW)}"
+def _subject(rule: MetricRule, draft: FactDraft) -> str:
+    """Кого касается метрика: subject правила — про стендовую метрику, для другой берём её название."""
+    return rule.subject if rule.example == draft.metric and rule.subject else _title(draft)
+
+
+def _metric_sentence(cause: Cause, group: list[FactDraft], siblings) -> str:
+    """Фраза по подтверждённым фактам одной метрики; вид фразы задаёт правило, период — окно факта."""
+    rule = next(rule for rule in cause.primary if rule.matches(group[0].metric))
+    if rule.kind == "count":
+        return _events_phrase(_subject(rule, group[0]), group)
+    if rule.kind == "down":
+        return _down_phrase(cause, rule, group)
+    if rule.kind == "growth":
+        return _latency_phrase(rule, group, siblings)
+    return _level_phrase(rule, group)
+
+
+def _count_sentence(cause: Cause, group: list[FactDraft]) -> str:
+    """Сопутствующий признак (завершения по OOM при давлении памяти): только сами наблюдения.
+
+    Главный уровень (процент памяти) не додумывается — его в подтвердившихся фактах может не быть.
+    """
+    rule = next(rule for rule in cause.corroborating if rule.matches(group[0].metric))
+    return _events_phrase(_subject(rule, group[0]), group)
+
+
+def _down_phrase(cause: Cause, rule: MetricRule, group: list[FactDraft]) -> str:
+    """Нулевое значение за окно — хотя бы один неуспешный замер, а не непрерывный простой."""
+    values = ", ".join(f"{window_phrase(d.window or SHORT_WINDOW)} — {_value(d)}" for d in group)
+    consequence = ("зависимый компонент не отвечал" if cause.hypothesis_class == "зависимость"
+                   else "сервис не был готов принимать запросы")
+    return f"{_subject(rule, group[0])}: {values}. Был хотя бы один неуспешный замер: {consequence}."
+
+
+def _latency_phrase(rule: MetricRule, group: list[FactDraft], siblings) -> str:
+    """Рост задержки: короткое окно против часа — той же метрики, взятым из базы сравнения."""
+    text = f"{_subject(rule, group[0])} выросла: {_value(group[0])} {window_phrase(group[0].window or SHORT_WINDOW)}"
+    base = (siblings or {}).get((group[0].metric, LONG_WINDOW))
+    if base is not None and base is not group[0]:
+        text += f" против {_value(base)} {window_phrase(base.window or LONG_WINDOW)}"
     return text + "."
 
 
-def _metric_phrase(cause: Cause, subject: str, own: list[FactDraft]) -> str:
-    now, hour = window_phrase(SHORT_WINDOW), window_phrase(LONG_WINDOW)
-    short = own[0]
-    long = own[1] if len(own) > 1 else None
-    text = {"limit": f"{subject} {limit_word(short.value)}: пик {_value(short)} {now}",
-            "average": f"{subject} {limit_word(short.value)}: в среднем {_value(short)} {now}",
-            "share": f"{subject} достигает {_value(short)} {now}"}[cause.style]
-    if long:
-        text += {"limit": f", {hour} — {_value(long)}", "average": f", {hour} — {_value(long)}",
-                 "share": f" против {_value(long)} {hour}"}[cause.style]
+def _level_phrase(rule: MetricRule, group: list[FactDraft]) -> str:
+    """Уровень одной метрики по окнам: каждое окно названо своим периодом, час идёт сравнением."""
+    subject = _subject(rule, group[0])
+    first, rest = group[0], group[1:]
+    if rule.style == "share":
+        text = f"{subject} достигает {_value(first)} {window_phrase(first.window or SHORT_WINDOW)}"
+    else:
+        measure = "пик" if rule.style == "limit" else "в среднем"
+        text = f"{subject} {limit_word(first.value)}: {measure} {_value(first)} {window_phrase(first.window or SHORT_WINDOW)}"
+    for draft in rest:
+        if rule.style == "share":
+            text += f" против {_value(draft)} {window_phrase(draft.window or SHORT_WINDOW)}"
+        else:
+            text += f", {window_phrase(draft.window or SHORT_WINDOW)} — {_value(draft)}"
     return text + "."
 
 

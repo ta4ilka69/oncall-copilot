@@ -93,6 +93,7 @@
   <div class="grounding">
     <div class="eyebrow">Проверка обоснования сервером: {{ card.grounding_label }}</div>
     <p>Модель назвала причину «{{ card.grounding.title }}» (класс {{ card.model_answer.class }}) и сослалась на факты {{ fact_links(card.model_answer.fact_ids) }}.</p>
+    {% if card.grounding.reason %}<p>{{ card.grounding.reason }}.</p>{% endif %}
     {% if card.grounding.contradictions %}
     <ul>
       {% for item in card.grounding.contradictions %}

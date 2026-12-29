@@ -175,8 +175,8 @@ def test_units_and_meaning_are_respected():
 def test_dependency_variants():
     down, up = metric("bank_api_up", 0, unit=""), metric("bank_api_up", 1, unit="")
     assert check("dependency_unavailable", [down]).status == g.SUPPORTED
-    assert check("dependency_unavailable", [down]).text == ("Доступность bank_api за последние 15 минут перед"
-                                                            " срабатыванием — 0: зависимый компонент не отвечал.")
+    assert check("dependency_unavailable", [down]).text == ("Доступность bank_api: за последние 15 минут перед срабатыванием"
+                                                            " — 0. Был хотя бы один неуспешный замер: зависимый компонент не отвечал.")
     refused = check("dependency_unavailable", [up])
     assert refused.status == g.CONTRADICTED and "компонент был доступен" in refused.contradictions[0]["reason"]
     assert check("dependency_unavailable", [metric("payment_up", 0, unit="")]).status == g.UNSUPPORTED, \
@@ -240,8 +240,10 @@ def test_event_relevance_depends_on_alert():
                                               " лог: Error: UPGRADE FAILED: PAYMENT_PORT=abc", 6)
     assert event_relevant(deploy_job, "HighHttp5xx")
     assert signs([deploy_job], "HighHttp5xx")[deploy_job.key] == ["deploy_config_error"]
-    # Общий сбой pipeline принимает упавший deploy и в карточке сбоя сервиса: факт действительно говорит о сбое доставки.
-    assert check("pipeline_failure", [deploy_job], "HighHttp5xx").status == g.SUPPORTED
+    # Событие с конкретной причиной не обосновывает общий сбой: такой кандидат для него не предлагался.
+    generic = check("pipeline_failure", [deploy_job], "HighHttp5xx")
+    assert generic.status == g.CONTRADICTED
+    assert "точнее описывается причиной «Ошибка настройки deploy»" in generic.contradictions[0]["reason"]
 
 
 def test_specific_event_cause_replaces_generic_candidate():
@@ -408,3 +410,50 @@ async def test_historical_card_without_grounding_renders_as_before(stand_factory
     assert old["grounding"] is None and old["model_answer"] is None and old["hypothesis"]["cause"] is None
     page = (await stand.client.get(f"/alerts/{card['id']}")).text
     assert "Текст собран на сервере" not in page and "Проверка обоснования" not in page and old["hypothesis"]["text"] in page
+
+
+def test_phrase_period_follows_each_fact_window():
+    """Период в фразе берётся из окна факта: час не выдаётся за последние 15 минут; оба окна — в любом порядке."""
+    cpu15, cpu60 = metric("cpu_pct", 96), metric("cpu_pct", 93, "60m")
+    assert check("cpu_pressure", [cpu15]).text == ("Загрузка CPU payment почти достигает лимита: в среднем 96 %"
+                                                   " за последние 15 минут перед срабатыванием.")
+    hour_only = check("cpu_pressure", [cpu60]).text
+    assert hour_only == ("Загрузка CPU payment близка к лимиту: в среднем 93 % за 60 минут до срабатывания.")
+    assert "15 минут" not in hour_only
+    both = ("Загрузка CPU payment почти достигает лимита: в среднем 96 % за последние 15 минут перед срабатыванием,"
+            " за 60 минут до срабатывания — 93 %.")
+    assert check("cpu_pressure", [cpu15, cpu60]).text == both
+    assert check("cpu_pressure", [cpu60, cpu15]).text == both
+    # Доля: час отдельно и как сравнение с коротким окном.
+    assert check("dependency_timeout", [metric("bank_api_timeout_pct", 12, "60m")]).text == (
+        "Доля таймаутов вызовов bank_api достигает 12 % за 60 минут до срабатывания.")
+    # Доступность — минимум за окно: ноль означает хотя бы один неуспешный замер, а не непрерывный простой.
+    down = check("dependency_unavailable", [metric("bank_api_up", 0, "60m", unit="")]).text
+    assert down == ("Доступность bank_api: за 60 минут до срабатывания — 0."
+                    " Был хотя бы один неуспешный замер: зависимый компонент не отвечал.")
+    assert "15 минут" not in down and "непрерывн" not in down
+
+
+def test_phrase_does_not_merge_different_metrics_into_windows():
+    """Разные метрики одной причины описываются отдельно и не склеиваются в сравнение двух окон."""
+    failures, flag = metric("readiness_probe_failures", 14, unit=""), metric("readiness_up", 0, "60m", unit="")
+    text = check("readiness_check_failing", [flag, failures]).text
+    assert text == ("За последние 15 минут перед срабатыванием зафиксированы неудачные проверки готовности payment — 14."
+                    " Флаг готовности payment: за 60 минут до срабатывания — 0."
+                    " Был хотя бы один неуспешный замер: сервис не был готов принимать запросы.")
+    # Память и сопутствующие OOM: каждое — по своим окнам, а не «память за 15 минут против OOM за час».
+    mixed = check("memory_pressure", [metric("oom_kills", 3, unit=""), metric("memory_limit_used_pct", 99)]).text
+    assert mixed == ("Память payment почти достигает лимита: пик 99 % за последние 15 минут перед срабатыванием."
+                     " За последние 15 минут перед срабатыванием зафиксированы завершения payment по OOM — 3.")
+
+
+def test_memory_pressure_with_only_oom_reference():
+    """Ссылка только на OOM: текст только по наблюдениям OOM, процент памяти не додумывается."""
+    oom15, oom60 = metric("oom_kills", 2.36, estimate=True, unit=""), metric("oom_kills", 4.06, "60m", estimate=True, unit="")
+    result = check("memory_pressure", [oom15])
+    assert result.status == g.SUPPORTED and result.supports == [oom15.key]
+    assert result.text == "За последние 15 минут перед срабатыванием зафиксированы завершения payment по OOM — оценка прироста ≈2,36."
+    assert "%" not in result.text and "Память" not in result.text and "утеч" not in result.text
+    both = check("memory_pressure", [oom60, oom15]).text
+    assert both == ("За последние 15 минут перед срабатыванием зафиксированы завершения payment по OOM — оценка прироста ≈2,36,"
+                    " за 60 минут до срабатывания — оценка прироста ≈4,06.")
