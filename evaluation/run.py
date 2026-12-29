@@ -153,8 +153,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 2
 
     statuses = metrics.get("statuses") or {}
+    accuracy = metrics.get("accuracy")
     say(
-        f"итог: точность {'н/д' if metrics.get('accuracy') is None else f'{metrics["accuracy"]}%'}; "
+        f"итог: точность {'н/д' if accuracy is None else f'{accuracy}%'}; "
         f"статусы READY/{statuses.get('READY', 0)} INSUFFICIENT/{statuses.get('INSUFFICIENT', 0)} "
         f"ERROR/{statuses.get('ERROR', 0)} без результата/{statuses.get('missing', 0)} "
         f"тайм-аут/{statuses.get('timeout', 0)}; прогон {'полный' if metrics['complete'] else 'неполный'}"
